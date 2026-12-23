@@ -29,7 +29,9 @@ let
 
   aso-session = pkgs.writeScriptBin "aso-session" ''
     #!${pkgs.bash}/bin/bash
-    export PATH=/run/current-system/sw/bin:/run/wrappers/bin:${roamingRuntime}
+    # PATH normal de la sesión: sin el Python del roaming para que las apps
+    # (p. ej. Affinity) no cojan caminos que dependan de él.
+    export PATH=/run/current-system/sw/bin:/run/wrappers/bin
     ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session
     status=$?
     ${pkgs.python3}/bin/python3 ${./aso-session-end.py} || true

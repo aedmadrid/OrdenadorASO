@@ -25,13 +25,37 @@ DSK
     done
   '';
 
-  affinity-studio = pkgs.appimageTools.wrapType2 {
+  affinity-src = pkgs.fetchurl {
+    url = "https://github.com/ryzendew/Linux-Affinity-Installer/releases/download/3.3.3-7/Affinity-3.3.3-7-x86_64.AppImage";
+    hash = "sha256-oe7nRdosSKqCoVSI56d8eJ58pJ2slThzVygpYvJXRUE=";
+  };
+
+  # El AppImage usa Python+rsync para copiar su prefijo de Wine y falla dentro
+  # del entorno FHS de NixOS. Forzamos su copia de reserva (cp -a), hacemos
+  # escribible el prefijo copiado (el store de Nix es de solo lectura) y
+  # reparamos prefijos antiguos que se quedaron sin permisos de escritura.
+  affinity-extracted = pkgs.appimageTools.extract {
     pname = "affinity-studio";
     version = "3.3.3-7";
-    src = pkgs.fetchurl {
-      url = "https://github.com/ryzendew/Linux-Affinity-Installer/releases/download/3.3.3-7/Affinity-3.3.3-7-x86_64.AppImage";
-      hash = "sha256-oe7nRdosSKqCoVSI56d8eJ58pJ2slThzVygpYvJXRUE=";
-    };
+    src = affinity-src;
+    postExtract = ''
+      cd $out
+      substituteInPlace AppRun \
+        --replace-fail 'have_python() {' 'have_python() {
+    return 1' \
+        --replace-fail 'touch "''${PREFIX}/.appimage-setup-complete"' 'chmod -R u+rwX "''${PREFIX}" || true
+        touch "''${PREFIX}/.appimage-setup-complete"' \
+        --replace-fail 'APP="$(affinity_dir)"' 'if [ -d "''${PREFIX}" ] && [ ! -w "''${PREFIX}" ]; then
+    chmod -R u+rwX "''${PREFIX}" 2>/dev/null || true
+fi
+APP="$(affinity_dir)"'
+    '';
+  };
+
+  affinity-studio = pkgs.appimageTools.wrapAppImage {
+    pname = "affinity-studio";
+    version = "3.3.3-7";
+    src = affinity-extracted;
     extraInstallCommands = ''
       install -Dm444 ${./assets/affinity.png} $out/share/icons/hicolor/512x512/apps/affinity-studio.png
       install -Dm644 ${./assets/affinity-studio.desktop} $out/share/applications/affinity-studio.desktop

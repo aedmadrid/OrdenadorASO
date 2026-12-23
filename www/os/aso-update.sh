@@ -27,6 +27,14 @@ BACKUP_DIR="$BACKUP_ROOT/asoupdate_$TIMESTAMP"
 
 log() { echo "[aso-update] $*"; }
 
+# El hostname lo fija el instalador en cada PC; no debe perderse al copiar la
+# configuration.nix del repo (que trae el valor por defecto "asolinux").
+CURRENT_HOST="$(sed -n 's/^[[:space:]]*networking\.hostName = "\([^"]*\)";.*/\1/p' "$DEST/configuration.nix" 2>/dev/null | head -1)"
+[ -n "$CURRENT_HOST" ] || CURRENT_HOST="asolinux"
+normalize_config() {
+  sed -E 's/^([[:space:]]*networking\.hostName = )"[^"]*";/\1"ASO_HOSTNAME";/' "$1"
+}
+
 mkdir -p /run/lock
 exec 9>/run/lock/aso-update.lock
 if ! flock -n 9; then
@@ -73,7 +81,15 @@ bash -n "$OS_SRC/aso-update.sh"
 
 CHANGED=0
 for f in "${FILES[@]}"; do
-  if [ ! -f "$DEST/$f" ] || ! cmp -s "$OS_SRC/$f" "$DEST/$f"; then
+  if [ ! -f "$DEST/$f" ]; then
+    CHANGED=1
+    log "cambio detectado: $f"
+  elif [ "$f" = "configuration.nix" ]; then
+    if ! diff -q <(normalize_config "$OS_SRC/$f") <(normalize_config "$DEST/$f") >/dev/null; then
+      CHANGED=1
+      log "cambio detectado: $f"
+    fi
+  elif ! cmp -s "$OS_SRC/$f" "$DEST/$f"; then
     CHANGED=1
     log "cambio detectado: $f"
   fi
@@ -139,6 +155,9 @@ fi
 for f in "${FILES[@]}"; do
   install -m 0644 "$OS_SRC/$f" "$DEST/$f"
 done
+if [ "$CURRENT_HOST" != "asolinux" ]; then
+  sed -i "s/networking.hostName = \"asolinux\";/networking.hostName = \"$CURRENT_HOST\";/" "$DEST/configuration.nix"
+fi
 for tree in "${TREES[@]}"; do
   rm -rf "$DEST/$tree"
   cp -a "$OS_SRC/$tree" "$DEST/$tree"
