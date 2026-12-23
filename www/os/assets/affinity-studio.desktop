@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Affinity
+Comment=Affinity v3 (suite de diseño gráfico)
+Exec=affinity-studio %U
+Icon=affinity-studio
+Terminal=false
+Categories=Graphics;VectorGraphics;RasterGraphics;
+StartupNotify=true
+StartupWMClass=affinity.exe

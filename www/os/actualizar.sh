@@ -1,4 +1,5 @@
 #!/run/current-system/sw/bin/bash
+# actualizar.sh — actualización manual de ASOLinux (config + cutefish-nixos).
 
 skip_checks=false
 if [[ "$1" == "--fuerza" ]]; then
@@ -14,7 +15,6 @@ if ! $skip_checks; then
 echo "Vamos a verificar tu sistema..."
 echo "__________________________________________"
 
-# Verificar si existe directorio /ASO
 if [ ! -d "/ASO" ]; then
     echo "[ERROR] El directorio /ASO no existe."
     echo "Sigue las instrucciones en https://asolinux.aedm.org.es/install para continuar."
@@ -23,7 +23,6 @@ else
     echo "[OK] El directorio /ASO existe"
 fi
 
-# Verificar si es nixOS
 if [ ! -f "/etc/nixos/configuration.nix" ]; then
     echo "[ERROR] Este sistema no tiene un archivo de configuración de nixOS."
     echo "Sigue las instrucciones en https://asolinux.aedm.org.es/install para continuar."
@@ -32,8 +31,7 @@ else
     echo "[OK] Este sistema base es nixOS"
 fi
 
-# Verificar si es una versión compatible de nixOS
-if [[ ! "$(nixos-version)" =~ ^25\.11 ]]; then
+if [[ ! "$(nixos-version)" =~ ^2[5-9]\.(05|11) ]]; then
     echo "[ERROR] Este sistema no tiene una versión compatible de nixOS."
     echo "Sigue las instrucciones en https://asolinux.aedm.org.es/install para continuar."
     exit 1
@@ -41,7 +39,6 @@ else
     echo "[OK] Este sistema tiene una versión compatible de nixOS"
 fi
 
-# Verificar si se tiene permiso de root
 if [ "$(id -u)" != "0" ]; then
     echo "[ERROR] Este script debe ser ejecutado como root."
     echo "Sigue las instrucciones en https://asolinux.aedm.org.es/install para continuar."
@@ -61,55 +58,73 @@ echo "#      Actualizar/Instalar ASOLinux      #"
 echo "##########################################"
 echo ""
 echo "Borrando archivos temporales..."
-rm -rf /tmp/*
+rm -rf /tmp/aso-manual.* 2>/dev/null || true
 echo "[OK] Archivos temporales borrados"
 echo ""
-echo "Eliminando configuración obsoleta..."
-rm -rf /etc/nixos/configuration.nix
-echo "[OK] Configuración obsoleta eliminada"
-echo ""
-echo "Descargando mapa del sistema..."
 
-download_config() {
-    local url="https://asolinux.aedm.org.es/os/configuration.nix"
-    local dest="/etc/nixos/configuration.nix"
+DEST="/etc/nixos"
+REPO_TARBALL="${ASO_REPO_TARBALL:-https://github.com/aedmadrid/OrdenadorASO/archive/refs/heads/main.tar.gz}"
+BACKUP_DIR="/etc/nixos/backups/manual_$(date +%Y%m%d_%H%M%S)"
+TMP="$(mktemp -d /tmp/aso-manual.XXXXXX)"
+trap 'rm -rf "$TMP"' EXIT
 
-    if curl -L -o "$dest" "$url" --connect-timeout 10 --max-time 120 --retry 3 --retry-delay 5 --silent --show-error; then
-        echo "Archivo descargado en $dest"
-        return 0
-    else
-        echo "[ERROR] Fallo en la descarga: Código de salida $?"
-        return 1
-    fi
+mkdir -p "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR" 2>/dev/null || true
+for f in flake.nix flake.lock configuration.nix aso-login.nix aso-apps.nix aso-update.sh aso-roaming.py aso-greeter.py aso-session-end.py; do
+    [ -f "$DEST/$f" ] && cp -a "$DEST/$f" "$BACKUP_DIR/$f"
+done
+for d in cutefish-nixos assets; do
+    [ -d "$DEST/$d" ] && cp -a "$DEST/$d" "$BACKUP_DIR/$d"
+done
+echo "[OK] Copia de seguridad en $BACKUP_DIR"
+
+restore_backup() {
+    echo "Restaurando configuración anterior..."
+    cp -a "$BACKUP_DIR"/. "$DEST"/ 2>/dev/null || true
 }
 
-# Intentar descargar y manejar errores
-if download_config; then
-    echo "[OK] Mapa del sistema descargado correctamente."
-else
-    echo "[ERROR] Error al descargar el mapa del sistema. Abortando."
+echo "Descargando ASOLinux del repositorio público..."
+if ! curl -fsSL --connect-timeout 10 --max-time 180 --retry 3 --retry-delay 5 -o "$TMP/repo.tar.gz" "$REPO_TARBALL"; then
+    echo "[ERROR] Fallo al descargar el repositorio. Abortando."
+    exit 1
+fi
+tar -xzf "$TMP/repo.tar.gz" -C "$TMP"
+OS_SRC="$(find "$TMP" -maxdepth 4 -type d -path '*/www/os' | head -1)"
+if [ -z "$OS_SRC" ] || [ ! -f "$OS_SRC/flake.nix" ] || [ ! -d "$OS_SRC/cutefish-nixos" ] || [ ! -d "$OS_SRC/assets" ]; then
+    echo "[ERROR] El archivo descargado no contiene www/os completo. Abortando."
     exit 1
 fi
 
+for nixfile in flake.nix configuration.nix aso-login.nix aso-apps.nix; do
+    if ! nix-instantiate --parse "$OS_SRC/$nixfile" > /dev/null 2>&1; then
+        echo "[ERROR] $nixfile tiene errores de sintaxis. Abortando."
+        exit 1
+    fi
+done
+for pyfile in aso-roaming.py aso-greeter.py aso-session-end.py; do
+    if ! python3 -m py_compile "$OS_SRC/$pyfile"; then
+        echo "[ERROR] $pyfile no compila. Abortando."
+        exit 1
+    fi
+done
+rm -rf "$OS_SRC/__pycache__"
+bash -n "$OS_SRC/actualizar.sh"
+bash -n "$OS_SRC/aso-update.sh"
+bash -n "$OS_SRC/instalar.sh"
+echo "[OK] Configuración descargada y validada"
+
+cp -a "$OS_SRC"/. "$DEST"/
 echo "Reconstruyendo sistema con las nuevas actualizaciones..."
 
-rebuild_system() {
-    if nixos-rebuild switch --upgrade; then
-        echo "[OK] Sistema reconstruido y actualizado exitosamente."
-        return 0
-    else
-        echo "[ERROR] Fallo en la reconstrucción del sistema: Código de salida $?"
-        return 1
-    fi
-}
-
-# Intentar reconstruir y manejar errores
-if rebuild_system; then
-    echo "Actualización completada exitosamente."
+if nixos-rebuild switch --flake "$DEST#asolinux" --upgrade; then
+    echo "[OK] Sistema reconstruido y actualizado exitosamente."
 else
-    echo "[ERROR] Error al reconstruir el sistema. Abortando."
+    echo "[ERROR] Fallo en la reconstrucción del sistema. Restaurando configuración."
+    restore_backup
+    nixos-rebuild switch --flake "$DEST#asolinux" || true
     exit 1
 fi
+
 clear
 echo "##########################################"
 echo "#      Actualizar/Instalar ASOLinux      #"
@@ -117,11 +132,10 @@ echo "##########################################"
 echo ""
 echo "Se ha actualizado el sistema."
 echo ""
-echo "Puedes reiniciar el sistema presionando cualquie tecla."
+echo "Puedes reiniciar el sistema presionando cualquier tecla."
 echo "Si no deseas reiniciar, presiona CTRL + C."
-echo "Presiona cualquier tecla para reiniciar..."
 echo "--------------------------------------------"
 
 read -n 1 -s -r -p ""
 echo "Reiniciando el sistema..."
-sudo reboot
+reboot

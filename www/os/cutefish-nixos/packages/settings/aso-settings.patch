@@ -1,0 +1,34 @@
+--- a/src/pages/about/aboutpage.cpp	2026-12-23 19:42:27
++++ b/src/pages/about/aboutpage.cpp	2026-12-23 19:42:27
+@@ -35,16 +35,15 @@
+         LayoutHints brandHints{.horizontalAlignment = Alignment::Center};
+         brandHints.margins.top = metrics::l;
+         brand->setLayoutHints(brandHints);
+-        Picture* logo = brand->addChild<Picture>(dataPath("images/logo.svg"));
++        Picture* logo = brand->addChild<Picture>("/run/current-system/sw/share/cutefish/aso-logo.png");
+         logo->setLayoutHints({.preferredWidth = 140, .preferredHeight = 72,
+                               .horizontalAlignment = Alignment::Center, .verticalAlignment = Alignment::Start});
+-        Label* name = brand->addChild<Label>("Cutefish");
++        Label* name = brand->addChild<Label>("ASOLinux");
+         name->setFontSize(metrics::points(22));
+         name->setWeight(700);
+         name->setColor(Color::rgb(0x3385FF));
+         name->setLayoutHints({.horizontalAlignment = Alignment::Center, .verticalAlignment = Alignment::Start});
+-        m_runningOn = brand->addChild<Label>(
+-                format(tr("Running on {system}"), {{"system", about::prettyProductName()}}));
++        m_runningOn = brand->addChild<Label>("Construido sobre Cutefish y NixOS");
+         m_runningOn->setLayoutHints({.horizontalAlignment = Alignment::Center, .verticalAlignment = Alignment::Start});
+ 
+         Card* card = content()->addChild<Card>(Card::Style::List);
+--- a/src/window/pagelist.cpp	2026-12-23 19:42:27
++++ b/src/window/pagelist.cpp	2026-12-23 19:42:27
+@@ -65,9 +65,6 @@
+     add({.id = "touchscreen", .name = "touchscreen", .title = trNoop("Touchscreen"), .icon = "touchscreen.svg",
+          .iconColor = Color::rgb(0x999999), .category = trNoop("Devices"),
+          .keywords = trNoop("touch, touch screen, touch panel")});
+-    add({.id = "accounts", .name = "accounts", .title = trNoop("Users"), .icon = "accounts.svg",
+-         .iconColor = Color::rgb(0xDA7C43), .category = trNoop("System"),
+-         .keywords = trNoop("accounts, password, login, administrator, avatar")});
+     add({.id = "language", .name = "language", .title = trNoop("Language & Region"), .icon = "globe.svg",
+          .iconColor = Color::rgb(0x20A7FF), .category = trNoop("System"),
+          .keywords = trNoop("region, locale, system language, country, formats, first day of week, measurement "

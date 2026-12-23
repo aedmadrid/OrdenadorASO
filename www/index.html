@@ -8,30 +8,64 @@
         <h2>Instalar ASOLinux</h2>
         <h3>Requisitos</h3>
         <ul>
-            <li>Un disco duro de al menos 20GB</li>
-            <li>Un procesador de 64 bits (amd64 o arm64)</li>
-            <li>Una conexión a internet estable</li>
-            <li>Un sistema operativo NixOS 25.11</li>
+            <li>Un disco duro de al menos 32GB (se borra por completo)</li>
+            <li>Un PC amd64 con arranque UEFI</li>
+            <li>Una conexión a internet por cable durante la instalación</li>
             <li>Al menos 4GB de RAM</li>
-            <li>
-                Un directorio persistente en /ASO y /ASO/Descargas y
-                /ASO/Documentos, estos deben de ser accesibles desde el usuario
-                "aedm".
-            </li>
+            <li>ASO.app en el móvil para confirmar el acceso por QR</li>
         </ul>
-        <h3>Instalación</h3>
-        <p>Abre el terminal y ejecuta como ROOT:</p>
-        <p
+        <p>
+            El instalador crea tres particiones: arranque EFI, sistema y /ASO
+            (donde viven los datos cifrados de cada persona). El escritorio es
+            Cutefish en Wayland y solo se entra escaneando un QR con ASO.app.
+            Cada persona tiene su propia cuenta local, con sus carpetas
+            Escritorio, Documentos y Descargas privadas (ningún otro usuario
+            puede acceder a ellas). Sus datos se cifran en reposo, se mueven
+            entre los PCs de la sede y se borran tras 30 días sin iniciar
+            sesión.
+        </p>
+        <h3>Instalación en un PC amd64 real</h3>
+        <ol>
+            <li>
+                Descarga el <strong>ISO mínimo de NixOS (amd64)</strong> y
+                arráncalo desde un USB en modo UEFI.
+            </li>
+            <li>
+                Conéctalo a internet (cable o <code>nmtui</code>) y averigua el
+                disco con <code>lsblk</code>.
+            </li>
+            <li>Ejecuta como root (sustituye <code>/dev/sda</code>):</li>
+        </ol>
+        <pre
             style="
                 font-family: monospace;
                 color: white;
                 background-color: black;
-                width: 500px;
                 padding: 20px;
+                white-space: pre-wrap;
             "
-        >
-            curl -L https://asolinux.aedm.org.es/os/actualizar.sh | bash
+        >curl -fsSL https://asolinux.aedm.org.es/os/instalar.sh | bash -s -- --disco /dev/sda --nombre aula-01</pre>
+        <p>
+            Te pedirá confirmación antes de borrar el disco y una contraseña de
+            emergencia para <code>root</code> y <code>aedm</code>. Al terminar,
+            copia <code>/etc/aso-roaming/cluster.key</code> al resto de PCs para
+            que compartan datos.
         </p>
+        <h3>Actualizar un ASOLinux ya instalado</h3>
+        <p>
+            Las actualizaciones de configuración y parches de seguridad son
+            automáticas cada día. Para forzar una actualización manual, como
+            root:
+        </p>
+        <pre
+            style="
+                font-family: monospace;
+                color: white;
+                background-color: black;
+                padding: 20px;
+                white-space: pre-wrap;
+            "
+        >curl -fsSL https://asolinux.aedm.org.es/os/actualizar.sh | bash</pre>
         <br />
         <hr />
 

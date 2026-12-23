@@ -1,38 +1,67 @@
-# Edita este archivo de configuración para definir qué se debe instalar en
-# tu sistema. La ayuda está disponible en la página del manual configuration.nix(5)
-# y en el manual de NixOS (accesible ejecutando 'nixos-help').
+# ASOLinux — configuración NixOS con Cutefish (Wayland) y login por QR de
+# VerificASO. Los usuarios locales se crean al iniciar sesión (uno por persona
+# de VerificASO) y sus datos se mueven entre los PCs de la sede por la red
+# local con `aso-roaming`. Se borran pasados 30 días sin iniciar sesión.
 
-{ config, pkgs, ... }:
+{ config, lib, pkgs, ... }:
 
+let
+  aso = pkgs.callPackage ./aso-login.nix { };
+  apps = pkgs.callPackage ./aso-apps.nix { };
+in
 {
-  imports =
-    [ # Incluir los resultados del escaneo de hardware.
-      ./hardware-configuration.nix
-    ];
+  imports = [
+    ./hardware-configuration.nix
+  ];
+
+  system.nixos.distroName = "ASOLinux";
+  system.nixos.distroId = "asolinux";
+  system.nixos.vendorName = "AEDM";
+
+  nix.settings.experimental-features = [ "nix-command" "flakes" ];
 
   # Cargador de arranque.
   boot.loader.systemd-boot.enable = true;
   boot.loader.efi.canTouchEfiVariables = true;
 
-  networking.hostName = "nixos"; # Define tu nombre de host.
-  # networking.wireless.enable = true;  # Habilita soporte inalámbrico vía wpa_supplicant.
-
-  # Configura el proxy de red si es necesario
-  # networking.proxy.default = "http://user:password@proxy:port/";
-  # networking.proxy.noProxy = "127.0.0.1,localhost,internal.domain";
-
-  # Habilitar red
+  # Cambia el hostname en cada PC (se muestra en ASO.app al confirmar el QR).
+  networking.hostName = "asolinux";
   networking.networkmanager.enable = true;
-
-  # Asegurar que NetworkManager espere por la red
   systemd.services.NetworkManager-wait-online.enable = true;
 
-  # Establece tu zona horaria.
+  # Necesario para el descubrimiento mDNS de otros PCs de la sede.
+  services.avahi = {
+    enable = true;
+    nssmdns4 = true;
+    openFirewall = true;
+    settings.publish = {
+      "disable-publishing" = false;
+      "publish-addresses" = true;
+    };
+  };
+  networking.firewall.allowedTCPPorts = [ 8787 ];
+  environment.etc."avahi/services/aso-roaming.service".text = ''
+    <?xml version="1.0" standalone='no'?>
+    <!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+    <service-group>
+      <name replace-wildcards="yes">ASO Roaming on %h</name>
+      <service>
+        <type>_aso-roaming._tcp</type>
+        <port>8787</port>
+      </service>
+    </service-group>
+  '';
+
   time.timeZone = "Europe/Madrid";
-
-  # Selecciona propiedades de internacionalización.
   i18n.defaultLocale = "es_ES.UTF-8";
-
+  environment.sessionVariables = {
+    LANG = "es_ES.UTF-8";
+    LANGUAGE = "es_ES:es";
+  };
+  i18n.supportedLocales = [ "en_US.UTF-8/UTF-8" "es_ES.UTF-8/UTF-8" ];
+  # Fusiona en /run/current-system/sw/share/locale los catálogos .mo de todos
+  # los paquetes de Cutefish (el toolkit los busca ahí tras nuestro parche).
+  environment.pathsToLink = [ "/share/locale" ];
   i18n.extraLocaleSettings = {
     LC_ADDRESS = "es_ES.UTF-8";
     LC_IDENTIFICATION = "es_ES.UTF-8";
@@ -45,26 +74,59 @@
     LC_TIME = "es_ES.UTF-8";
   };
 
-  # Habilitar el sistema de ventanas X11.
+  # X11 solo como soporte de teclado/XWayland; el escritorio es Wayland.
   services.xserver.enable = true;
-
-  # Habilitar el entorno de escritorio GNOME.
-  services.xserver.displayManager.gdm.enable = true;
-  services.xserver.desktopManager.gnome.enable = true;
-
-  # Configurar mapa de teclado en X11
   services.xserver.xkb = {
     layout = "es";
     variant = "";
   };
-
-  # Configurar mapa de teclado en consola
   console.keyMap = "es";
 
-  # Habilitar CUPS para imprimir documentos.
-  services.printing.enable = true;
+  # Cutefish (módulo de cutefish-nixos). Su propio display manager se apaga:
+  # usamos greetd con nuestro greeter QR.
+  services.desktopManager.cutefish.enable = true;
+  services.desktopManager.cutefish.displayManager.enable = false;
 
-  # Habilitar sonido con pipewire.
+  services.greetd = {
+    enable = true;
+    settings = {
+      default_session = {
+        command = "${pkgs.cage}/bin/cage -- ${aso.aso-greeter}/bin/aso-greeter";
+        user = "greeter";
+      };
+    };
+  };
+
+  # greetd inicia la sesión de un usuario ya autenticado por nuestro greeter
+  # (QR de VerificASO). La autenticación por contraseña de PAM no se usa aquí;
+  # el acceso de emergencia sigue por TTY con `aedm`/root y contraseña.
+  security.pam.services.greetd.text = lib.mkForce ''
+    auth required ${pkgs.pam}/lib/security/pam_permit.so
+    account include login
+    password required ${pkgs.pam}/lib/security/pam_permit.so
+    session include login
+  '';
+
+  users.mutableUsers = true;
+  users.users.greeter = {
+    isSystemUser = true;
+    group = "greeter";
+    home = "/var/lib/greeter";
+    createHome = true;
+    extraGroups = [ "video" "render" "input" ];
+  };
+
+  # Cuenta compartida de emergencia/mantenimiento (sin acceso al escritorio
+  # por QR; entra por TTY con contraseña). Define su contraseña con `passwd aedm`
+  # y la de root con `passwd root`.
+  users.users.aedm = {
+    isNormalUser = true;
+    description = "Asociación de Estudiantes de Diseño de Madrid (emergencia)";
+    extraGroups = [ "networkmanager" "wheel" ];
+    packages = with pkgs; [ ];
+  };
+
+  services.printing.enable = true;
   services.pulseaudio.enable = false;
   security.rtkit.enable = true;
   services.pipewire = {
@@ -72,63 +134,133 @@
     alsa.enable = true;
     alsa.support32Bit = true;
     pulse.enable = true;
-    # Si quieres usar aplicaciones JACK, descomenta esto
-    #jack.enable = true;
-
-    # usa el gestor de sesiones de ejemplo (ningún otro está empaquetado aún así que esto está habilitado por defecto,
-    # no hay necesidad de redefinirlo en tu config por ahora)
-    #media-session.enable = true;
   };
 
-  # Habilitar soporte para touchpad (habilitado por defecto en la mayoría de desktopManager).
-  # services.xserver.libinput.enable = true;
-
-  # Definir una cuenta de usuario. No olvides establecer una contraseña con 'passwd'.
-  users.users.aedm = {
-    isNormalUser = true;
-    description = "Asociación de Estudiantes de Diseño de Madrid";
-    extraGroups = [ "networkmanager" "wheel" ];  # Añadido wheel
-    packages = with pkgs; [
-    #  thunderbird
-    ];
-  };
-
-  # Permitir paquetes no libres
   nixpkgs.config.allowUnfree = true;
-
-  # Lista de paquetes instalados en el perfil del sistema. Para buscar, ejecuta:
-  # $ nix search wget
+  # Firmware y aceleración gráfica para hardware real (Wi-Fi, GPU Intel/AMD…).
+  hardware.enableRedistributableFirmware = true;
+  hardware.graphics.enable = true;
+  hardware.cpu.intel.updateMicrocode = true;
+  hardware.cpu.amd.updateMicrocode = true;
   environment.systemPackages = with pkgs; [
     curl
-    chromium
-    vim  # Para editar logs si es necesario
+    vim
+    google-chrome
+    notion-electron
+    apps.affinity-studio
+    (lib.hiPrio apps.aso-branding)
+    (lib.hiPrio apps.aso-hidden-apps)
+  ] ++ [
+    # Necesarios para que buildEnv fusione sus catálogos .mo en
+    # /run/current-system/sw/share/locale.
+    pkgs.cutefish.cutefish-toolkit
+    pkgs.cutefish.cutefish-framework
+    pkgs.cutefish.cutefish-compositor
   ];
 
-  # Algunos programas necesitan wrappers SUID, se pueden configurar más o se
-  # inician en sesiones de usuario.
-  # programs.mtr.enable = true;
-  # programs.gnupg.agent = {
-  #   enable = true;
-  #   enableSSHSupport = true;
-  # };
+  # Carpetas XDG siempre en español para cada usuario nuevo.
+  environment.etc."xdg/user-dirs.defaults".text = ''
+    DESKTOP=Escritorio
+    DOWNLOAD=Descargas
+    TEMPLATES=Plantillas
+    PUBLICSHARE=Público
+    DOCUMENTS=Documentos
+    MUSIC=Música
+    PICTURES=Imágenes
+    VIDEOS=Vídeos
+  '';
 
-  # Lista de servicios que quieres habilitar:
+  # Directorios persistentes de ASOLinux.
+  systemd.tmpfiles.rules = [
+    "d /ASO 0755 root root -"
+    # Escritorio, Documentos y Descargas son por usuario dentro de
+    # /ASO/usuarios/<u_...> (home 0700, cifrado en reposo); no hay carpetas
+    # compartidas en /ASO.
+    "d /ASO/roaming 0700 root root -"
+    "d /ASO/usuarios 0711 root root -"
+    "d /etc/aso-roaming 0700 root root -"
+    "d /run/aso-roaming 0755 root root -"
+    "d /var/lib/greeter 0700 greeter greeter -"
+  ];
 
-  # Habilitar el demonio OpenSSH.
-  # services.openssh.enable = true;
+  # Demonio de cuentas locales + roaming P2P.
+  systemd.services.aso-roaming = {
+    description = "ASO roaming (cuentas locales y sincronización P2P)";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "network.target" ];
+    serviceConfig = {
+      ExecStart = "${aso.aso-roaming}/bin/aso-roaming serve";
+      Restart = "always";
+      RestartSec = 2;
+    };
+  };
 
-  # Abrir puertos en el firewall.
-  # networking.firewall.allowedTCPPorts = [ ... ];
-  # networking.firewall.allowedUDPPorts = [ ... ];
-  # O deshabilitar el firewall completamente.
-  # networking.firewall.enable = false;
+  # Actualizaciones automáticas: sincroniza la configuración desde el repo
+  # público de GitHub y actualiza nixpkgs (parches de seguridad) cada día.
+  systemd.services.aso-update = {
+    description = "Actualización remota de ASOLinux (config + parches de seguridad)";
+    wants = [ "network-online.target" ];
+    after = [ "network-online.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${aso.aso-update}/bin/aso-update";
+      TimeoutStartSec = "4h";
+      Nice = 10;
+    };
+  };
+  systemd.timers.aso-update = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = "*-*-* 04:30:00";
+      RandomizedDelaySec = "1h";
+      Persistent = true;
+    };
+  };
 
-  # Este valor determina la versión de NixOS desde la cual se tomaron los ajustes
-  # predeterminados para datos stateful, como ubicaciones de archivos y versiones
-  # de bases de datos en tu sistema. Está perfectamente bien y recomendado dejar
-  # este valor en la versión de la primera instalación de este sistema.
-  # Antes de cambiar este valor lee la documentación para esta opción
-  # (ej. man configuration.nix o en https://nixos.org/nixos/options.html).
-  system.stateVersion = "25.11"; # ¿Leíste el comentario?
+  # Limpieza automática de generaciones antiguas para no llenar el disco.
+  nix.gc = {
+    automatic = true;
+    dates = "weekly";
+    options = "--delete-older-than 14d";
+  };
+  nix.settings.auto-optimise-store = true;
 
+  # Limpieza diaria de usuarios y datos caducados (30 días desde último login).
+  systemd.services.aso-roaming-gc = {
+    description = "Limpieza de usuarios ASOLinux caducados";
+    after = [ "aso-roaming.service" ];
+    requires = [ "aso-roaming.service" ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${aso.aso-roaming}/bin/aso-roaming gc";
+    };
+  };
+  systemd.timers.aso-roaming-gc = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnCalendar = "daily";
+      Persistent = true;
+    };
+  };
+
+  # Red de seguridad: si una sesión termina de forma anómala (o el cierre de
+  # sesión no llegó al demonio), cifra los homes que queden sin sesión activa.
+  systemd.services.aso-roaming-seal = {
+    description = "Cifrar homes de ASOLinux sin sesión activa";
+    after = [ "aso-roaming.service" ];
+    requires = [ "aso-roaming.service" ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${aso.aso-roaming}/bin/aso-roaming seal-inactive";
+    };
+  };
+  systemd.timers.aso-roaming-seal = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnBootSec = "2min";
+      OnUnitActiveSec = "5min";
+    };
+  };
+
+  system.stateVersion = "25.11";
 }

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Notion
+Comment=Notion
+Exec=notion-electron %U
+Icon=notion-electron
+Terminal=false
+Categories=Office;Utility;
+StartupNotify=true
+StartupWMClass=Notion

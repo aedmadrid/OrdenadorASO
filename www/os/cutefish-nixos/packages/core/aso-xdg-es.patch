@@ -1,0 +1,25 @@
+--- a/session/userdirectories.cpp	2026-12-23 20:10:09
++++ b/session/userdirectories.cpp	2026-12-23 20:10:09
+@@ -19,14 +19,14 @@
+         return;
+ 
+     static const std::pair<const char*, const char*> directories[] = {
+-            {"DESKTOP", "Desktop"},
+-            {"DOWNLOAD", "Downloads"},
+-            {"TEMPLATES", "Templates"},
+-            {"PUBLICSHARE", "Public"},
+-            {"DOCUMENTS", "Documents"},
+-            {"MUSIC", "Music"},
+-            {"PICTURES", "Pictures"},
+-            {"VIDEOS", "Videos"},
++            {"DESKTOP", "Escritorio"},
++            {"DOWNLOAD", "Descargas"},
++            {"TEMPLATES", "Plantillas"},
++            {"PUBLICSHARE", "Público"},
++            {"DOCUMENTS", "Documentos"},
++            {"MUSIC", "Música"},
++            {"PICTURES", "Imágenes"},
++            {"VIDEOS", "Vídeos"},
+     };
+ 
+     std::string contents;
