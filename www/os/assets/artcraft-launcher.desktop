@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ArtCraft Launcher
+Comment=Instalador y lanzador de aplicaciones de ArtCraft
+Exec=artcraft-launcher %U
+Icon=artcraft-launcher
+Terminal=false
+Categories=Graphics;Utility;
+StartupNotify=true
+StartupWMClass=artcraft-launcher

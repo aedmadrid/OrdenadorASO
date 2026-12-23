@@ -148,6 +148,7 @@ in
     google-chrome
     notion-electron
     apps.affinity-studio
+    apps.artcraft-launcher
     (lib.hiPrio apps.aso-branding)
     (lib.hiPrio apps.aso-hidden-apps)
   ] ++ [
