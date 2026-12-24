@@ -2121,29 +2121,6 @@ static void add_hit(float x, float y, float w, float h, const std::string &actio
     g_hits.push_back(Hit{x, y, w, h, action});
 }
 
-static std::string grid_type_label(const Result &r) {
-    switch (r.type) {
-        case RES_APP:
-            if (r.subtitle.find("Flatpak") != std::string::npos) return "Flatpak";
-            if (r.subtitle.find("AppImage") != std::string::npos) return "AppImage";
-            return "Aplicación";
-        case RES_WEB:
-            return "Web";
-        case RES_AI:
-            return "IA";
-        case RES_APPIMAGE:
-            return "AppImage · Instalar";
-        case RES_FLATPAK:
-            return "Flatpak · Instalar";
-        case RES_ARTCRAFT:
-            return "ArtCraft";
-        case RES_FILE:
-            return "Archivo";
-        default:
-            return "";
-    }
-}
-
 static void draw_ui(SkCanvas *c, float W, float H) {
     // Fondo.
     SkPaint bg;
@@ -2204,7 +2181,7 @@ static void draw_ui(SkCanvas *c, float W, float H) {
     const float rows_y0 = panel_y + 12.0f;
     const float rows_bottom = panel_y + panel_h - footer_h - 6.0f;
     const float avail = std::max(40.0f, rows_bottom - rows_y0);
-    const float cell_h = 120.0f;
+    const float cell_h = 114.0f;
     const float div_h = 26.0f;
     auto row_h = [&](const GridRow &row) { return row.divider ? div_h : cell_h; };
 
@@ -2314,20 +2291,12 @@ static void draw_ui(SkCanvas *c, float W, float H) {
             bool show_cross = !res.installed && res.type != RES_WEB && res.type != RES_AI &&
                               res.type != RES_FILE && res.type != RES_DIVIDER;
             float title_max = cell_w - 22.0f - (show_cross ? 18.0f : 0.0f);
-            std::string shown_title = elide_text(res.title, 13.5f, true, title_max);
-            float tw = measure_text(shown_title, 13.5f, true);
+            std::string shown_title = elide_text(res.title, 14.0f, true, title_max);
+            float tw = measure_text(shown_title, 14.0f, true);
             float total_w = tw + (show_cross ? 18.0f : 0.0f);
             float tx = cell_x + (cell_w - total_w) / 2.0f;
-            draw_text(c, shown_title, tx, y + 96.0f, 13.5f, COL_TEXTO, 0, 0.0f, true);
-            if (show_cross) draw_crossed_download(c, tx + tw + 4.0f, y + 83.0f, 14.0f);
-
-            std::string sub = grid_type_label(res);
-            SkColor sub_col = COL_TEXTO3;
-            if (installing) {
-                sub = (ist.phase.empty() ? "Instalando" : ist.phase) + "… " + std::to_string(ist.progress) + " %";
-                sub_col = COL_VERDE;
-            }
-            draw_text(c, sub, cell_x + cell_w / 2.0f, y + 112.0f, 10.5f, sub_col, 1, cell_w - 16.0f);
+            draw_text(c, shown_title, tx, y + 98.0f, 14.0f, COL_TEXTO, 0, 0.0f, true);
+            if (show_cross) draw_crossed_download(c, tx + tw + 4.0f, y + 85.0f, 14.0f);
 
             add_hit(cell_x + 4.0f, y + 2.0f, cell_w - 8.0f, rh - 6.0f, act);
         }
