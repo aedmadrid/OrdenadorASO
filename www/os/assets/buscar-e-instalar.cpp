@@ -2982,9 +2982,7 @@ static void draw_ui(SkCanvas *c, float W, float H) {
                         c->drawPath(sb.detach(), star);
                     }
                     draw_text(c, res.title, rx + 52.0f, y + rh / 2.0f + 5.5f, 15.5f, COL_BLANCO, 0,
-                              rw - 120.0f, true);
-                    draw_text(c, "IA", rx + rw - 14.0f, y + rh / 2.0f + 4.0f, 12.0f,
-                              SkColorSetARGB(165, 215, 226, 248), 2);
+                              rw - 64.0f, true);
                 } else {
                     fill_round(c, rx, y + 3.0f, rw, rh - 7.0f, 12.0f,
                                selected ? SkColorSetARGB(62, 255, 255, 255)
