@@ -127,6 +127,8 @@ struct UI {
     std::vector<BtDev> bt_devices;
     std::vector<PanelRow> rows;
     int panel_sel = 0;
+    float panel_scroll = 0.0f;
+    bool panel_ensure_visible = true;
     bool wifi_scanning = false;
     bool bt_scanning = false;
     bool bt_scanned = false;
@@ -459,12 +461,14 @@ static void rebuild_rows() {
                     size_t idx = static_cast<size_t>((static_cast<int>(u.panel_sel) + d * static_cast<int>(k) + static_cast<int>(u.rows.size()) * 4) % static_cast<int>(u.rows.size()));
                     if (row_selectable(u.rows[idx].type)) {
                         u.panel_sel = static_cast<int>(idx);
+                        u.panel_ensure_visible = true;
                         return;
                     }
                 }
             }
         }
     }
+    u.panel_ensure_visible = true;
 }
 
 static void move_panel_selection(int dir) {
@@ -476,6 +480,7 @@ static void move_panel_selection(int dir) {
         idx = (idx + dir + n) % n;
         if (row_selectable(u.rows[static_cast<size_t>(idx)].type)) {
             u.panel_sel = idx;
+            u.panel_ensure_visible = true;
             return;
         }
     }
@@ -615,6 +620,8 @@ static void open_wifi_panel() {
     u.bt_busy = false;
     u.bt_devices.clear();
     u.wifi_scanning = true;
+    u.panel_scroll = 0.0f;
+    u.panel_ensure_visible = true;
     rebuild_rows();
     start_wifi_scan();
 }
@@ -850,6 +857,10 @@ static void handle_key(SDL_Keycode sym, bool ctrl, bool alt, bool meta) {
             move_panel_selection(-1);
         } else if (sym == SDLK_DOWN || sym == SDLK_TAB) {
             move_panel_selection(1);
+        } else if (sym == SDLK_PAGEUP) {
+            for (int k = 0; k < 5; ++k) move_panel_selection(-1);
+        } else if (sym == SDLK_PAGEDOWN) {
+            for (int k = 0; k < 5; ++k) move_panel_selection(1);
         } else if (enter) {
             activate_panel_row(u.panel_sel);
         } else if (sym == SDLK_r) {
@@ -1059,8 +1070,31 @@ static void draw_wifi_panel(SkCanvas *c, float W, float H) {
     const float py = 46.0f;
     float content_h = 0.0f;
     for (const auto &r : u.rows) content_h += row_height(r.type);
-    float panel_h = 48.0f + content_h + 40.0f + (u.panel_message.empty() ? 0.0f : 24.0f);
-    panel_h = std::min(panel_h, H - py - 14.0f);
+    const float msg_h = u.panel_message.empty() ? 0.0f : 24.0f;
+    float panel_h = 88.0f + content_h + msg_h;
+    const float max_panel_h = H - py - 14.0f;
+    panel_h = std::min(panel_h, max_panel_h);
+    const float rows_y0 = py + 62.0f + msg_h;
+    const float rows_y1 = py + panel_h - 26.0f;
+    const float visible_h = std::max(0.0f, rows_y1 - rows_y0);
+    const float max_scroll = std::max(0.0f, content_h - visible_h);
+    if (u.panel_ensure_visible && !u.rows.empty()) {
+        float sel_top = 0.0f;
+        float sel_bottom = 0.0f;
+        for (size_t i = 0; i < u.rows.size(); ++i) {
+            float rh = row_height(u.rows[i].type);
+            if (static_cast<int>(i) == u.panel_sel) {
+                sel_top = sel_top;
+                sel_bottom = sel_top + rh;
+                break;
+            }
+            sel_top += rh;
+        }
+        if (sel_top < u.panel_scroll) u.panel_scroll = sel_top;
+        if (sel_bottom > u.panel_scroll + visible_h) u.panel_scroll = sel_bottom - visible_h;
+        u.panel_ensure_visible = false;
+    }
+    u.panel_scroll = std::max(0.0f, std::min(u.panel_scroll, max_scroll));
     draw_shadow_card(c, px, py, pw, panel_h, 14.0f, COL_BLANCO);
     stroke_round(c, px, py, pw, panel_h, 14.0f, COL_GRIS2, 1.0f);
 
@@ -1084,74 +1118,88 @@ static void draw_wifi_panel(SkCanvas *c, float W, float H) {
     else conn = "Sin conexión";
     draw_text(c, conn, px + pad, py + 54.0f, TextStyle{13.0f, COL_GRIS4, false, 0, pw - pad * 2.0f - 24.0f});
 
-    float y = py + 64.0f;
     if (!u.panel_message.empty()) {
         SkColor mc = u.panel_message_kind == "error" ? COL_ROJO : (u.panel_message_kind == "ok" ? COL_NEGRO : COL_GRIS5);
-        draw_text(c, u.panel_message, px + pad, y + 4.0f, TextStyle{13.0f, mc, false, 0, pw - pad * 2.0f});
-        y += 24.0f;
+        draw_text(c, u.panel_message, px + pad, py + 72.0f, TextStyle{13.0f, mc, false, 0, pw - pad * 2.0f});
     }
 
-    float max_y = py + panel_h - 24.0f;
+    c->save();
+    c->clipRect(SkRect::MakeXYWH(px + 4.0f, rows_y0, pw - 8.0f, visible_h));
+    float y = rows_y0 - u.panel_scroll;
     for (size_t i = 0; i < u.rows.size(); ++i) {
         const auto &row = u.rows[i];
         float rh = row_height(row.type);
-        if (y + rh > max_y) break;
+        bool visible_row = (y + rh > rows_y0) && (y < rows_y1);
         bool selectable = row_selectable(row.type);
         bool selected = selectable && static_cast<int>(i) == u.panel_sel;
         float rx = px + 8.0f;
         float rw = pw - 16.0f;
 
         if (row.type == ROW_HEADER) {
-            draw_text(c, row.label, px + pad, y + 19.0f, TextStyle{13.0f, COL_NEGRO, false, 0, 0.0f, true});
+            if (visible_row) draw_text(c, row.label, px + pad, y + 19.0f, TextStyle{13.0f, COL_NEGRO, false, 0, 0.0f, true});
             y += rh;
             continue;
         }
         if (row.type == ROW_NOTE) {
-            draw_text(c, row.label, px + pad, y + 18.0f,
-                      TextStyle{13.0f, (row.label == u.wifi_error || row.label == u.bt_error) ? COL_ROJO : COL_GRIS4,
-                                false, 0, rw - pad});
+            if (visible_row) {
+                draw_text(c, row.label, px + pad, y + 18.0f,
+                          TextStyle{13.0f, (row.label == u.wifi_error || row.label == u.bt_error) ? COL_ROJO : COL_GRIS4,
+                                    false, 0, rw - pad});
+            }
             y += rh;
             continue;
         }
 
         std::string action = "panel_row:" + std::to_string(i);
         bool hovered = (g_ui.hover_action == action);
-        if (selected || hovered) {
-            fill_round(c, rx, y + 1.0f, rw, rh - 2.0f, 8.0f, SkColorSetRGB(0xea, 0xfc, 0xee));
-            fill_round(c, rx, y + 4.0f, 3.0f, rh - 8.0f, 1.5f, COL_VERDE);
-        }
-
-        if (row.type == ROW_WIFI) {
-            const WifiNet &net = u.networks[static_cast<size_t>(row.index)];
-            std::string label = net.ssid + (net.connected ? "  ·  Conectado" : "");
-            draw_text(c, label, px + pad + 4.0f, y + 25.0f,
-                      TextStyle{14.5f, COL_NEGRO, false, 0, rw - pad - 100.0f});
-            float right = px + pw - pad - 4.0f;
-            if (!net.security.empty()) {
-                draw_lock_icon(c, right - 14.0f, y + 12.0f - 5.0f, 0.9f, COL_GRIS4);
-                right -= 20.0f;
+        if (visible_row) {
+            if (selected || hovered) {
+                fill_round(c, rx, y + 1.0f, rw, rh - 2.0f, 8.0f, SkColorSetRGB(0xea, 0xfc, 0xee));
+                fill_round(c, rx, y + 4.0f, 3.0f, rh - 8.0f, 1.5f, COL_VERDE);
             }
-            draw_signal_bars(c, right - 20.0f, y + 10.0f, net.signal, net.connected ? COL_NEGRO : COL_GRIS5);
-        } else if (row.type == ROW_BT_DEV) {
-            draw_text(c, row.label, px + pad + 4.0f, y + 20.0f,
-                      TextStyle{14.5f, COL_NEGRO, false, 0, rw - pad - 20.0f});
-            draw_text(c, row.sub, px + pad + 4.0f, y + 35.0f,
-                      TextStyle{11.0f, COL_GRIS4, false, 0, rw - pad - 20.0f});
-        } else {
-            draw_text(c, row.label, px + pad + 4.0f, y + 23.0f,
-                      TextStyle{14.0f, COL_GRIS5, false, 0, rw - pad - 12.0f});
-            if (row.type == ROW_REFRESH || row.type == ROW_BT_SCAN) {
-                if (u.hover_action == action || selected) {
-                    stroke_round(c, rx, y + 1.0f, rw, rh - 2.0f, 8.0f, COL_VERDE, 1.2f);
+
+            if (row.type == ROW_WIFI) {
+                const WifiNet &net = u.networks[static_cast<size_t>(row.index)];
+                std::string label = net.ssid + (net.connected ? "  ·  Conectado" : "");
+                draw_text(c, label, px + pad + 4.0f, y + 25.0f,
+                          TextStyle{14.5f, COL_NEGRO, false, 0, rw - pad - 100.0f});
+                float right = px + pw - pad - 4.0f;
+                if (!net.security.empty()) {
+                    draw_lock_icon(c, right - 14.0f, y + 12.0f - 5.0f, 0.9f, COL_GRIS4);
+                    right -= 20.0f;
+                }
+                draw_signal_bars(c, right - 20.0f, y + 10.0f, net.signal, net.connected ? COL_NEGRO : COL_GRIS5);
+            } else if (row.type == ROW_BT_DEV) {
+                draw_text(c, row.label, px + pad + 4.0f, y + 20.0f,
+                          TextStyle{14.5f, COL_NEGRO, false, 0, rw - pad - 20.0f});
+                draw_text(c, row.sub, px + pad + 4.0f, y + 35.0f,
+                          TextStyle{11.0f, COL_GRIS4, false, 0, rw - pad - 20.0f});
+            } else {
+                draw_text(c, row.label, px + pad + 4.0f, y + 23.0f,
+                          TextStyle{14.0f, COL_GRIS5, false, 0, rw - pad - 12.0f});
+                if (row.type == ROW_REFRESH || row.type == ROW_BT_SCAN) {
+                    if (u.hover_action == action || selected) {
+                        stroke_round(c, rx, y + 1.0f, rw, rh - 2.0f, 8.0f, COL_VERDE, 1.2f);
+                    }
                 }
             }
+            add_hit(rx, y, rw, rh, action);
         }
-        add_hit(rx, y, rw, rh, action);
         y += rh;
     }
+    c->restore();
 
-    draw_text(c, "↑↓ navegar  ·  Enter elegir  ·  R actualizar  ·  Esc cerrar", px + pw / 2.0f,
-              py + panel_h - 12.0f, TextStyle{11.5f, COL_GRIS4, false, 1, pw - 24.0f});
+    if (max_scroll > 0.0f && visible_h > 4.0f) {
+        float track_x = px + pw - 7.0f;
+        float track_w = 3.0f;
+        fill_round(c, track_x, rows_y0, track_w, visible_h, 1.5f, COL_GRIS2);
+        float thumb_h = std::max(22.0f, visible_h * (visible_h / std::max(1.0f, content_h)));
+        float thumb_y = rows_y0 + (u.panel_scroll / max_scroll) * (visible_h - thumb_h);
+        fill_round(c, track_x, thumb_y, track_w, thumb_h, 1.5f, COL_GRIS4);
+    }
+
+    draw_text(c, "↑↓/RePág navegar  ·  Enter elegir  ·  R actualizar  ·  Esc cerrar", px + pw / 2.0f,
+              py + panel_h - 10.0f, TextStyle{11.0f, COL_GRIS4, false, 1, pw - 20.0f});
 }
 
 static void draw_modal_overlay(SkCanvas *c, float W, float H) {
@@ -1431,6 +1479,12 @@ int main() {
                 SDL_GetRendererOutputSize(ren, &ow, &oh);
                 float scale = static_cast<float>(std::max(1, oh)) / 800.0f;
                 click_at(static_cast<float>(ev.button.x) / scale, static_cast<float>(ev.button.y) / scale);
+            } else if (ev.type == SDL_MOUSEWHEEL) {
+                if (g_ui.mode == Mode::WIFI_PANEL) {
+                    g_ui.panel_scroll -= static_cast<float>(ev.wheel.y) * 48.0f;
+                    g_ui.panel_ensure_visible = false;
+                    mark_dirty();
+                }
             }
         }
 
