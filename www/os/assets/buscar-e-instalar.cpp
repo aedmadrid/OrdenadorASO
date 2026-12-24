@@ -13,7 +13,10 @@
 #include <SDL.h>
 
 #include <fontconfig/fontconfig.h>
+#include <cairo.h>
+#include <librsvg/rsvg.h>
 
+#include <core/SkBitmap.h>
 #include <core/SkCanvas.h>
 #include <core/SkColor.h>
 #include <core/SkData.h>
@@ -396,13 +399,57 @@ static void remove_last_utf8(std::string &s) {
     s.erase(i);
 }
 
+static sk_sp<SkImage> load_svg_image(const std::string &path, int size) {
+    GError *error = nullptr;
+    RsvgHandle *handle = rsvg_handle_new_from_file(path.c_str(), &error);
+    if (!handle) {
+        if (error) g_error_free(error);
+        return nullptr;
+    }
+    cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
+    if (!surface || cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+        if (surface) cairo_surface_destroy(surface);
+        g_object_unref(handle);
+        return nullptr;
+    }
+    cairo_t *cr = cairo_create(surface);
+    RsvgRectangle viewport{0, 0, static_cast<double>(size), static_cast<double>(size)};
+    gboolean ok = rsvg_handle_render_document(handle, cr, &viewport, &error);
+    cairo_surface_flush(surface);
+    sk_sp<SkImage> result;
+    if (ok && cairo_surface_status(surface) == CAIRO_STATUS_SUCCESS) {
+        int stride = cairo_image_surface_get_stride(surface);
+        unsigned char *data = cairo_image_surface_get_data(surface);
+        SkImageInfo info = SkImageInfo::Make(size, size, kBGRA_8888_SkColorType, kPremul_SkAlphaType);
+        SkBitmap bitmap;
+        if (bitmap.tryAllocPixels(info)) {
+            unsigned char *dst = static_cast<unsigned char *>(bitmap.getPixels());
+            for (int y = 0; y < size; ++y) {
+                std::memcpy(dst + static_cast<size_t>(y) * bitmap.rowBytes(),
+                            data + static_cast<size_t>(y) * stride, static_cast<size_t>(size) * 4);
+            }
+            result = SkImages::RasterFromBitmap(bitmap);
+        }
+    }
+    if (error) g_error_free(error);
+    cairo_destroy(cr);
+    cairo_surface_destroy(surface);
+    g_object_unref(handle);
+    return result;
+}
+
 static sk_sp<SkImage> load_icon_image(const std::string &path) {
     if (path.empty()) return nullptr;
     auto it = g_icon_cache.find(path);
     if (it != g_icon_cache.end()) return it->second;
-    sk_sp<SkData> data = SkData::MakeFromFileName(path.c_str());
     sk_sp<SkImage> img;
-    if (data) img = SkImages::DeferredFromEncodedData(data);
+    std::string lower = lower_str(path);
+    if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".svg") == 0) {
+        img = load_svg_image(path, 192);
+    } else {
+        sk_sp<SkData> data = SkData::MakeFromFileName(path.c_str());
+        if (data) img = SkImages::DeferredFromEncodedData(data);
+    }
     g_icon_cache[path] = img;
     return img;
 }
@@ -570,6 +617,7 @@ static std::string resolve_icon(const std::string &name) {
     } else {
         std::vector<fs::path> roots = {
             g_home / ".local/share/icons/hicolor",
+            g_home / ".local/share/icons/Cutefish",
             "/run/current-system/sw/share/icons/hicolor",
             "/run/current-system/sw/share/icons/Cutefish",
             "/run/current-system/sw/share/icons/Adwaita",
@@ -577,13 +625,24 @@ static std::string resolve_icon(const std::string &name) {
             "/run/current-system/sw/share/icons",
         };
         const char *sizes[] = {"256x256", "512x512", "128x128", "96x96", "64x64", "48x48", "32x32"};
-        const char *cats[] = {"apps", "devices", "places", "mimetypes", "actions"};
+        const char *cats[] = {"apps", "devices", "places", "mimetypes", "actions", "status"};
         for (const auto &root : roots) {
             for (const char *sz : sizes) {
                 for (const char *cat : cats) {
                     fs::path p = root / sz / cat / (name + ".png");
                     if (fs::exists(p, ec)) { found = p.string(); goto done; }
                 }
+            }
+            // Temas tipo Cutefish: <tema>/apps/scalable/<icono>.svg
+            for (const char *cat : cats) {
+                fs::path p = root / cat / "scalable" / (name + ".svg");
+                if (fs::exists(p, ec)) { found = p.string(); goto done; }
+                fs::path p2 = root / cat / (name + ".svg");
+                if (fs::exists(p2, ec)) { found = p2.string(); goto done; }
+                fs::path p3 = root / "scalable" / cat / (name + ".svg");
+                if (fs::exists(p3, ec)) { found = p3.string(); goto done; }
+                fs::path p4 = root / cat / "64" / (name + ".svg");
+                if (fs::exists(p4, ec)) { found = p4.string(); goto done; }
             }
             fs::path p = root / (name + ".png");
             if (fs::exists(p, ec)) { found = p.string(); goto done; }
@@ -1790,6 +1849,105 @@ static void launcher_hide() {
     if (!g_daemon_mode) g_quit.store(true);
 }
 
+static void box_blur_h(const std::vector<uint32_t> &src, std::vector<uint32_t> &dst, int w, int h, int r) {
+    const int window = 2 * r + 1;
+    for (int y = 0; y < h; ++y) {
+        long long sb = 0, sg = 0, sr = 0, sa = 0;
+        auto add = [&](int x) {
+            uint32_t p = src[static_cast<size_t>(y) * w + x];
+            sb += p & 0xff;
+            sg += (p >> 8) & 0xff;
+            sr += (p >> 16) & 0xff;
+            sa += (p >> 24) & 0xff;
+        };
+        auto sub = [&](int x) {
+            uint32_t p = src[static_cast<size_t>(y) * w + x];
+            sb -= p & 0xff;
+            sg -= (p >> 8) & 0xff;
+            sr -= (p >> 16) & 0xff;
+            sa -= (p >> 24) & 0xff;
+        };
+        for (int x = -r; x <= r; ++x) add(std::clamp(x, 0, w - 1));
+        for (int x = 0; x < w; ++x) {
+            dst[static_cast<size_t>(y) * w + x] =
+                static_cast<uint32_t>((sb / window) & 0xff) |
+                (static_cast<uint32_t>((sg / window) & 0xff) << 8) |
+                (static_cast<uint32_t>((sr / window) & 0xff) << 16) |
+                (static_cast<uint32_t>((sa / window) & 0xff) << 24);
+            sub(std::clamp(x - r, 0, w - 1));
+            add(std::clamp(x + r + 1, 0, w - 1));
+        }
+    }
+}
+
+static void box_blur_v(const std::vector<uint32_t> &src, std::vector<uint32_t> &dst, int w, int h, int r) {
+    const int window = 2 * r + 1;
+    for (int x = 0; x < w; ++x) {
+        long long sb = 0, sg = 0, sr = 0, sa = 0;
+        auto add = [&](int y) {
+            uint32_t p = src[static_cast<size_t>(y) * w + x];
+            sb += p & 0xff;
+            sg += (p >> 8) & 0xff;
+            sr += (p >> 16) & 0xff;
+            sa += (p >> 24) & 0xff;
+        };
+        auto sub = [&](int y) {
+            uint32_t p = src[static_cast<size_t>(y) * w + x];
+            sb -= p & 0xff;
+            sg -= (p >> 8) & 0xff;
+            sr -= (p >> 16) & 0xff;
+            sa -= (p >> 24) & 0xff;
+        };
+        for (int y = -r; y <= r; ++y) add(std::clamp(y, 0, h - 1));
+        for (int y = 0; y < h; ++y) {
+            dst[static_cast<size_t>(y) * w + x] =
+                static_cast<uint32_t>((sb / window) & 0xff) |
+                (static_cast<uint32_t>((sg / window) & 0xff) << 8) |
+                (static_cast<uint32_t>((sr / window) & 0xff) << 16) |
+                (static_cast<uint32_t>((sa / window) & 0xff) << 24);
+            sub(std::clamp(y - r, 0, h - 1));
+            add(std::clamp(y + r + 1, 0, h - 1));
+        }
+    }
+}
+
+static void blur_background_image() {
+    if (!g_bg_image) return;
+    int w = g_bg_image->width();
+    int h = g_bg_image->height();
+    if (w <= 0 || h <= 0) return;
+    std::vector<uint32_t> pixels(static_cast<size_t>(w) * h);
+    SkImageInfo info = SkImageInfo::Make(w, h, kRGBA_8888_SkColorType, kPremul_SkAlphaType);
+    if (!g_bg_image->readPixels(info, pixels.data(), static_cast<size_t>(w) * 4, 0, 0)) return;
+    // Desenfoca a baja resolución (rápido incluso en 1080p/4K) y luego se
+    // estira con interpolación lineal: vidrio líquido sin coste apreciable.
+    int factor = std::max(1, std::max(w, h) / 420);
+    int sw = (w + factor - 1) / factor;
+    int sh = (h + factor - 1) / factor;
+    std::vector<uint32_t> small(static_cast<size_t>(sw) * sh);
+    for (int y = 0; y < sh; ++y) {
+        for (int x = 0; x < sw; ++x) {
+            small[static_cast<size_t>(y) * sw + x] =
+                pixels[static_cast<size_t>(std::min(h - 1, y * factor)) * w + std::min(w - 1, x * factor)];
+        }
+    }
+    std::vector<uint32_t> tmp(small.size());
+    int radius = std::max(3, sw / 42);
+    for (int pass = 0; pass < 2; ++pass) {
+        box_blur_h(small, tmp, sw, sh, radius);
+        box_blur_v(tmp, small, sw, sh, radius);
+    }
+    SkImageInfo small_info = SkImageInfo::Make(sw, sh, kRGBA_8888_SkColorType, kPremul_SkAlphaType);
+    SkBitmap bitmap;
+    if (!bitmap.tryAllocPixels(small_info)) return;
+    unsigned char *dst = static_cast<unsigned char *>(bitmap.getPixels());
+    for (int y = 0; y < sh; ++y) {
+        std::memcpy(dst + static_cast<size_t>(y) * bitmap.rowBytes(),
+                    small.data() + static_cast<size_t>(y) * sw, static_cast<size_t>(sw) * 4);
+    }
+    g_bg_image = SkImages::RasterFromBitmap(bitmap);
+}
+
 static void capture_desktop_background() {
     g_bg_image.reset();
     g_bg_path = "/tmp/aso-buscar-bg-" + std::to_string(getuid()) + ".png";
@@ -1811,6 +1969,7 @@ static void capture_desktop_background() {
     if (rc != 0) return;
     sk_sp<SkData> data = SkData::MakeFromFileName(g_bg_path.c_str());
     if (data) g_bg_image = SkImages::DeferredFromEncodedData(data);
+    blur_background_image();
 }
 
 static bool ensure_sdl() {
@@ -2165,7 +2324,7 @@ static void draw_ui(SkCanvas *c, float W, float H) {
         c->drawImageRect(g_bg_image.get(), SkRect::MakeXYWH(0, 0, W, H),
                          SkSamplingOptions(SkFilterMode::kLinear), &bp);
         SkPaint frost;
-        frost.setColor(SkColorSetARGB(132, 226, 230, 238));
+        frost.setColor(SkColorSetARGB(58, 232, 236, 244));
         c->drawRect(SkRect::MakeXYWH(0, 0, W, H), frost);
     } else {
         SkPaint bg;
@@ -2179,9 +2338,10 @@ static void draw_ui(SkCanvas *c, float W, float H) {
     const float search_h = 62.0f;
 
     // Píldora de búsqueda flotante.
-    fill_round(c, search_x, search_y + 8.0f, search_w, search_h, search_h / 2.0f, SkColorSetARGB(70, 0, 0, 0));
-    fill_round(c, search_x, search_y, search_w, search_h, search_h / 2.0f, SkColorSetARGB(236, 38, 40, 46));
-    stroke_round(c, search_x, search_y, search_w, search_h, search_h / 2.0f, SkColorSetARGB(60, 255, 255, 255), 1.4f);
+    fill_round(c, search_x, search_y + 10.0f, search_w, search_h, search_h / 2.0f, SkColorSetARGB(55, 0, 0, 0));
+    fill_round(c, search_x, search_y + 4.0f, search_w, search_h, search_h / 2.0f, SkColorSetARGB(45, 0, 0, 0));
+    fill_round(c, search_x, search_y, search_w, search_h, search_h / 2.0f, SkColorSetARGB(202, 34, 36, 43));
+    stroke_round(c, search_x, search_y, search_w, search_h, search_h / 2.0f, SkColorSetARGB(85, 255, 255, 255), 1.5f);
     add_hit(search_x, search_y, search_w, search_h, "noop");
 
     SkPaint ip;
@@ -2216,9 +2376,10 @@ static void draw_ui(SkCanvas *c, float W, float H) {
     const float panel_bottom_limit = H - 130.0f;
     float panel_h = std::max(220.0f, panel_bottom_limit - panel_y);
 
-    fill_round(c, px, panel_y + 10.0f, panel_w, panel_h, 28.0f, SkColorSetARGB(85, 0, 0, 0));
-    fill_round(c, px, panel_y, panel_w, panel_h, 28.0f, SkColorSetARGB(224, 72, 75, 84));
-    stroke_round(c, px, panel_y, panel_w, panel_h, 28.0f, SkColorSetARGB(48, 255, 255, 255), 1.3f);
+    fill_round(c, px, panel_y + 14.0f, panel_w, panel_h, 30.0f, SkColorSetARGB(70, 0, 0, 0));
+    fill_round(c, px, panel_y + 6.0f, panel_w, panel_h, 30.0f, SkColorSetARGB(55, 0, 0, 0));
+    fill_round(c, px, panel_y, panel_w, panel_h, 30.0f, SkColorSetARGB(176, 52, 55, 63));
+    stroke_round(c, px, panel_y, panel_w, panel_h, 30.0f, SkColorSetARGB(90, 255, 255, 255), 1.4f);
     add_hit(px, panel_y, panel_w, panel_h, "noop");
 
     const int cols = std::clamp(static_cast<int>(panel_w / 150.0f), 4, 8);

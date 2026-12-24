@@ -46,8 +46,10 @@ let
       pkgs.SDL2.dev
       pkgs.nlohmann_json
       pkgs.fontconfig
+      pkgs.librsvg
+      pkgs.cairo
     ];
-    env.PKG_CONFIG_PATH = "${pkgs.SDL2.dev}/lib/pkgconfig:${pkgs.skia}/lib/pkgconfig:${pkgs.fontconfig.dev}/lib/pkgconfig:${pkgs.fontconfig}/lib/pkgconfig";
+    env.PKG_CONFIG_PATH = "${pkgs.SDL2.dev}/lib/pkgconfig:${pkgs.skia}/lib/pkgconfig:${lib.getDev pkgs.fontconfig}/lib/pkgconfig:${lib.getDev pkgs.cairo}/lib/pkgconfig:${lib.getDev pkgs.librsvg}/lib/pkgconfig";
     buildPhase = ''
       runHook preBuild
       mkdir -p build
@@ -56,7 +58,7 @@ let
         -DASO_FONT_TITLE='"${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans-Bold.ttf"' \
         -I${pkgs.nlohmann_json}/include \
         "$src" -o build/buscar-e-instalar \
-        $(pkg-config --cflags --libs sdl2 skia fontconfig)
+        $(pkg-config --cflags --libs sdl2 skia fontconfig librsvg-2.0 cairo)
       runHook postBuild
     '';
     installPhase = ''
