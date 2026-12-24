@@ -2340,6 +2340,49 @@ static void render_search_surface(float search_w, float search_h, float factor, 
     chosen->busy = true;
 }
 
+static void set_search_capsule_shape(wl_surface *surface, float w, float h) {
+    if (!g_cf_blur || !surface || w <= 0.0f || h <= 0.0f) return;
+    const float r = h * 0.5f;
+    const float k = 0.5522847498f * r;
+    wl_array arr;
+    wl_array_init(&arr);
+    auto add = [&](int32_t v) {
+        int32_t *slot = static_cast<int32_t *>(wl_array_add(&arr, sizeof(int32_t)));
+        if (slot) *slot = v;
+    };
+    auto cmd = [&](uint32_t c) { add(static_cast<int32_t>(c)); };
+    auto pt = [&](float x, float y) {
+        add(wl_fixed_from_double(static_cast<double>(x)));
+        add(wl_fixed_from_double(static_cast<double>(y)));
+    };
+    // Cápsula con semicírculos exactos (arcos circulares, no squircle).
+    cmd(CUTEFISH_SURFACE_BLUR_V1_PATH_COMMAND_MOVE_TO);
+    pt(r, 0.0f);
+    cmd(CUTEFISH_SURFACE_BLUR_V1_PATH_COMMAND_LINE_TO);
+    pt(w - r, 0.0f);
+    cmd(CUTEFISH_SURFACE_BLUR_V1_PATH_COMMAND_CUBIC_TO);
+    pt(w - r + k, 0.0f);
+    pt(w, r - k);
+    pt(w, r);
+    cmd(CUTEFISH_SURFACE_BLUR_V1_PATH_COMMAND_CUBIC_TO);
+    pt(w, r + k);
+    pt(w - r + k, h);
+    pt(w - r, h);
+    cmd(CUTEFISH_SURFACE_BLUR_V1_PATH_COMMAND_LINE_TO);
+    pt(r, h);
+    cmd(CUTEFISH_SURFACE_BLUR_V1_PATH_COMMAND_CUBIC_TO);
+    pt(r - k, h);
+    pt(0.0f, h - r + k);
+    pt(0.0f, h - r);
+    cmd(CUTEFISH_SURFACE_BLUR_V1_PATH_COMMAND_CUBIC_TO);
+    pt(0.0f, h - r - k);
+    pt(r - k, 0.0f);
+    pt(r, 0.0f);
+    cmd(CUTEFISH_SURFACE_BLUR_V1_PATH_COMMAND_CLOSE);
+    cutefish_surface_blur_v1_set_shape(g_cf_blur, surface, &arr);
+    wl_array_release(&arr);
+}
+
 static void update_cutefish_glass(float Wl, float H, float canvas_scale) {
     if (!g_glass_active || !g_cf_blur || !g_wl_surface || !g_win) return;
     int ww = 0, wh = 0;
@@ -2372,8 +2415,12 @@ static void update_cutefish_glass(float Wl, float H, float canvas_scale) {
         const int sr = static_cast<int>(std::lround(search_h * factor / 2.0f));
         wl_subsurface_set_position(g_search_subsurface, sx, sy);
         cutefish_surface_blur_v1_set(g_cf_blur, g_search_surface, 0, 0, sw, sh, sr);
+        // La cápsula se recorta con arcos circulares (el vidrio de Cutefish usa
+        // squircle por defecto); el borde se dibuja en la superficie con Skia.
+        set_search_capsule_shape(g_search_surface, search_w, search_h);
         // Píldora de búsqueda: vidrio oscuro algo más tintado.
         set_glass_material(g_cf_blur, g_search_surface, 0.07, 0.72);
+        cutefish_surface_blur_v1_set_glass_rim(g_cf_blur, g_search_surface, wl_fixed_from_double(0.0));
         render_search_surface(search_w, search_h, factor, canvas_scale);
     }
     wl_display_flush(g_wl_display);
@@ -2749,6 +2796,9 @@ static void draw_search_bar(SkCanvas *c, float W, float H, bool glass) {
         fill_round(c, 0.0f, 4.0f, W, H, H / 2.0f, SkColorSetARGB(45, 0, 0, 0));
         fill_round(c, 0.0f, 0.0f, W, H, H / 2.0f, SkColorSetARGB(202, 34, 36, 43));
         stroke_round(c, 0.0f, 0.0f, W, H, H / 2.0f, SkColorSetARGB(85, 255, 255, 255), 1.5f);
+    } else {
+        const float r = (H - 2.0f) * 0.5f;
+        stroke_round(c, 1.0f, 1.0f, W - 2.0f, H - 2.0f, r, SkColorSetARGB(92, 255, 255, 255), 1.5f);
     }
     SkPaint ip;
     ip.setAntiAlias(true);
