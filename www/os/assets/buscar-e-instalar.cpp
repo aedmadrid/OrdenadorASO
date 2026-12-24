@@ -250,6 +250,7 @@ static std::chrono::steady_clock::time_point g_files_scanned_at{};
 struct CachedIcon {
     sk_sp<SkImage> img;
     float coverage = 1.0f;
+    float bx0 = 0.0f, by0 = 0.0f, bx1 = 1.0f, by1 = 1.0f; // caja del contenido opaco
 };
 static std::map<std::string, CachedIcon> g_icon_cache;
 static std::map<std::string, std::string> g_icon_path_cache;
@@ -470,19 +471,44 @@ static sk_sp<SkImage> load_svg_image(const std::string &path, int size) {
     return result;
 }
 
-static float image_alpha_coverage(const sk_sp<SkImage> &img) {
-    if (!img) return 0.0f;
+static void analyze_icon_alpha(const sk_sp<SkImage> &img, CachedIcon &out) {
+    out.coverage = 1.0f;
+    out.bx0 = out.by0 = 0.0f;
+    out.bx1 = out.by1 = 1.0f;
+    if (!img) {
+        out.coverage = 0.0f;
+        return;
+    }
     int w = img->width();
     int h = img->height();
-    if (w <= 0 || h <= 0) return 0.0f;
+    if (w <= 0 || h <= 0) {
+        out.coverage = 0.0f;
+        return;
+    }
     std::vector<uint32_t> pixels(static_cast<size_t>(w) * h);
     SkImageInfo info = SkImageInfo::Make(w, h, kBGRA_8888_SkColorType, kPremul_SkAlphaType);
-    if (!img->readPixels(info, pixels.data(), static_cast<size_t>(w) * 4, 0, 0)) return 1.0f;
+    if (!img->readPixels(info, pixels.data(), static_cast<size_t>(w) * 4, 0, 0)) return;
     size_t opaque = 0;
-    for (uint32_t p : pixels) {
-        if (((p >> 24) & 0xff) > 16) ++opaque;
+    int min_x = w, min_y = h, max_x = -1, max_y = -1;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            uint32_t p = pixels[static_cast<size_t>(y) * w + x];
+            if (((p >> 24) & 0xff) > 16) {
+                ++opaque;
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+            }
+        }
     }
-    return static_cast<float>(opaque) / static_cast<float>(pixels.size());
+    out.coverage = static_cast<float>(opaque) / static_cast<float>(pixels.size());
+    if (max_x >= min_x && max_y >= min_y) {
+        out.bx0 = static_cast<float>(min_x) / static_cast<float>(w);
+        out.by0 = static_cast<float>(min_y) / static_cast<float>(h);
+        out.bx1 = static_cast<float>(max_x + 1) / static_cast<float>(w);
+        out.by1 = static_cast<float>(max_y + 1) / static_cast<float>(h);
+    }
 }
 
 static const CachedIcon *load_icon_image(const std::string &path) {
@@ -497,7 +523,7 @@ static const CachedIcon *load_icon_image(const std::string &path) {
         sk_sp<SkData> data = SkData::MakeFromFileName(path.c_str());
         if (data) entry.img = SkImages::DeferredFromEncodedData(data);
     }
-    entry.coverage = image_alpha_coverage(entry.img);
+    analyze_icon_alpha(entry.img, entry);
     auto inserted = g_icon_cache.emplace(path, std::move(entry));
     return &inserted.first->second;
 }
@@ -554,22 +580,37 @@ static bool draw_icon_image(SkCanvas *c, const std::string &path, float x, float
     (void)radius;
     const CachedIcon *icon = load_icon_image(path);
     if (!icon || !icon->img) return false;
-    // Iconos con fondo transparente (ArtCraft, visores…) van sobre una placa
-    // blanca en squircle; los de Cutefish ya traen su propia placa.
-    if (icon->coverage < 0.65f) {
-        draw_squircle_tile(c, x, y, size, SkColorSetARGB(242, 246, 247, 250));
-    }
-    const bool catalog = path.find("/aso-buscar/icons/") != std::string::npos ||
-                         path.find("/buscar-icons/") != std::string::npos;
+    const bool cutefish = path.find("/Cutefish/") != std::string::npos;
     float draw_size = size;
     float ox = x;
     float oy = y;
-    if (catalog) {
-        // Los iconos de App Store llenan todo el cuadrado; se reducen al
-        // tamaño de la placa de los iconos de Cutefish (60.882/64).
-        draw_size = size * (60.882f / 64.0f);
+    if (!cutefish) {
+        // Los iconos de App Store y los de apps del sistema llenan todo el
+        // cuadrado; se igualan a la placa visible de Cutefish (56/64) para que
+        // todos midan lo mismo a la vista.
+        draw_size = size * (56.0f / 64.0f);
         ox = x + (size - draw_size) / 2.0f;
         oy = y + (size - draw_size) / 2.0f;
+    }
+    // Los iconos con fondo transparente (logos como Chrome o Autodesk Viewer)
+    // se colocan sobre un squircle blanco y su contenido se ajusta con margen
+    // para que no toque el borde. Los que ya traen placa (Cutefish) se dejan.
+    const bool transparent_logo = !cutefish && icon->coverage < 0.82f;
+    if (transparent_logo) {
+        draw_squircle_tile(c, ox, oy, draw_size, SkColorSetARGB(242, 246, 247, 250));
+    }
+    float ix = ox, iy = oy, iw = draw_size, ih = draw_size;
+    if (transparent_logo) {
+        const float content_w = std::max(0.01f, icon->bx1 - icon->bx0);
+        const float content_h = std::max(0.01f, icon->by1 - icon->by0);
+        const float max_extent = std::max(content_w, content_h);
+        const float inner = 0.80f;
+        const float img_scale = std::min(1.0f, inner / max_extent);
+        iw = ih = draw_size * img_scale;
+        const float cx = (icon->bx0 + icon->bx1) * 0.5f;
+        const float cy = (icon->by0 + icon->by1) * 0.5f;
+        ix = ox + draw_size * 0.5f - cx * iw;
+        iy = oy + draw_size * 0.5f - cy * ih;
     }
     const SkPath &sq = squircle_path(draw_size);
     c->save();
@@ -577,7 +618,7 @@ static bool draw_icon_image(SkCanvas *c, const std::string &path, float x, float
     c->clipPath(sq, true);
     SkPaint p;
     p.setAntiAlias(true);
-    c->drawImageRect(icon->img.get(), SkRect::MakeWH(draw_size, draw_size),
+    c->drawImageRect(icon->img.get(), SkRect::MakeXYWH(ix - ox, iy - oy, iw, ih),
                      SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear), &p);
     c->restore();
     return true;
@@ -2251,7 +2292,7 @@ static bool ensure_sdl() {
 static void launcher_show() {
     if (g_ui.visible) return;
     if (!ensure_sdl()) return;
-    g_win = SDL_CreateWindow("Buscar e Instalar", 1280, 800,
+    g_win = SDL_CreateWindow("Busca apps y archivos", 1280, 800,
                              SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS | SDL_WINDOW_TRANSPARENT |
                              SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!g_win) {
@@ -2591,7 +2632,7 @@ static void draw_search_bar(SkCanvas *c, float W, float H, bool glass) {
     c->drawCircle(38.0f, 29.0f, 8.0f, ip);
     c->drawLine(44.0f, 35.0f, 50.0f, 41.0f, ip);
     if (g_ui.query.empty()) {
-        draw_text(c, "Buscar e Instalar", 68.0f, 39.0f, 20.0f, SkColorSetARGB(195, 235, 238, 244), 0, W - 100.0f);
+        draw_text(c, "Busca apps y archivos", 68.0f, 39.0f, 20.0f, SkColorSetARGB(195, 235, 238, 244), 0, W - 100.0f);
     } else {
         draw_text(c, g_ui.query, 68.0f, 39.0f, 22.0f, COL_BLANCO, 0, W - 100.0f);
         float qw = measure_text(g_ui.query, 22.0f, false);
