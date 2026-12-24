@@ -1,0 +1,17 @@
+diff --git a/session/processmanager.cpp b/session/processmanager.cpp
+index 69942fd..e0963d2 100644
+--- a/session/processmanager.cpp
++++ b/session/processmanager.cpp
+@@ -446,10 +446,8 @@ void ProcessManager::startDesktopProcess()
+     // dock's included, opens from one warm process; it draws the desktop on
+     // the trusted connection.
+     startShell();
+-    // Without it every administrator prompt fails, so it is restarted as the
+-    // core processes are.
+-    startCoreProcess("cutefish-polkit-agent");
+-
++    // ASOLinux: equipo público; no se lanza el agente polkit (ahorra RAM) y
++    // las tareas de administración se hacen desde el modo rescate root.
+     // Auto start
+     m_autostartTimer.start(100ms);
+ }

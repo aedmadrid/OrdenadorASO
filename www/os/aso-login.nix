@@ -13,6 +13,7 @@ let
     pkgs.coreutils
     pkgs.networkmanager
     pkgs.bluez
+    pkgs.systemd
   ];
 
   greeterRuntime = lib.makeBinPath [
@@ -32,9 +33,14 @@ let
     #!${pkgs.bash}/bin/bash
     export PATH=/run/current-system/sw/bin:/run/wrappers/bin
     export HOME=/root USER=root LOGNAME=root
+    # Menos fragmentación de heap en los procesos C++/Skia del escritorio.
+    export MALLOC_ARENA_MAX=2
+    export MALLOC_TRIM_THRESHOLD_=65536
+    export MALLOC_MMAP_THRESHOLD_=131072
     export XDG_RUNTIME_DIR="''${XDG_RUNTIME_DIR:-/run/user/0}"
     mkdir -p "$XDG_RUNTIME_DIR"
     chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
+    /run/current-system/sw/bin/buscar-e-instalar --ensure-web-apps || true
     exec ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session
   '';
 
@@ -85,6 +91,12 @@ let
     # PATH normal de la sesión: sin el Python del roaming para que las apps
     # (p. ej. Affinity) no cojan caminos que dependan de él.
     export PATH=/run/current-system/sw/bin:/run/wrappers/bin
+    # Menos fragmentación de heap en los procesos C++/Skia del escritorio.
+    export MALLOC_ARENA_MAX=2
+    export MALLOC_TRIM_THRESHOLD_=65536
+    export MALLOC_MMAP_THRESHOLD_=131072
+    # Entradas .desktop de apps web antes de que arranque el dock/launchpad.
+    buscar-e-instalar --ensure-web-apps || true
     ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session
     status=$?
     ${pkgs.python3}/bin/python3 ${./aso-session-end.py} || true

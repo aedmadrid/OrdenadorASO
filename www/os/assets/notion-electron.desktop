@@ -2,7 +2,7 @@
 Type=Application
 Name=Notion
 Comment=Notion
-Exec=notion-electron %U
+Exec=notion-electron-aso %U
 Icon=notion-electron
 Terminal=false
 Categories=Office;Utility;

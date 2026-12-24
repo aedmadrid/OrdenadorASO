@@ -47,6 +47,9 @@ stdenv.mkDerivation (finalAttrs: {
     ./compositor-nix-paths.patch
     # ASOLinux: logo propio en la barra, apps fijadas por defecto en el dock.
     ./aso-compositor-branding.patch
+    # ASOLinux: sin apagar/suspender en el menú (apagar solo en el greeter) y
+    # D-Bus para que «Buscar e Instalar» añada/quita apps del dock en vivo.
+    ./aso-compositor-power-dock.patch
   ];
 
   # Everything else with an FHS path. The session directories and the default

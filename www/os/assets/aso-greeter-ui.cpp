@@ -95,6 +95,7 @@ enum class Mode {
     WIFI_PASSWORD,
     ROOT_PASSWORD,
     ROOT_MENU,
+    SHUTDOWN_CONFIRM,
 };
 
 enum RowType {
@@ -158,6 +159,13 @@ struct UI {
     std::chrono::steady_clock::time_point seq_last{};
     bool wifi_focus = false;
     std::string hover_action;
+
+    // Apagado oculto: escribir «apagar» + Enter en el greeter.
+    std::string power_buf;
+    std::chrono::steady_clock::time_point power_last{};
+    int power_sel = 0; // 0 Apagar, 1 Cancelar
+    bool power_starting = false;
+    std::string power_error;
 
     // Último estado de red conocido por los jobs.
     NetState net;
@@ -759,6 +767,34 @@ static void apply_state(const json &res) {
     }
 }
 
+static void open_shutdown_confirm() {
+    auto &u = g_ui;
+    u.mode = Mode::SHUTDOWN_CONFIRM;
+    u.power_sel = 0;
+    u.power_starting = false;
+    u.power_error.clear();
+    u.power_buf.clear();
+}
+
+static void confirm_shutdown() {
+    auto &u = g_ui;
+    if (u.power_starting) return;
+    u.power_starting = true;
+    u.power_error.clear();
+    async_cmd(json{{"cmd", "poweroff"}}, 8, [](const json &res) {
+        auto &st = g_ui;
+        if (res.is_object() && res.value("ok", false)) {
+            st.power_error.clear();
+            // El sistema se apaga en breve; mantenemos el modal indicándolo.
+        } else {
+            st.power_starting = false;
+            st.power_error = res.value("error", std::string("No se pudo apagar el ordenador"));
+            mark_dirty();
+        }
+    });
+    mark_dirty();
+}
+
 static void do_action(const std::string &action) {
     auto &u = g_ui;
     if (action == "wifi_toggle") {
@@ -795,6 +831,10 @@ static void do_action(const std::string &action) {
         start_root_session(1);
     } else if (action == "root_opt:2") {
         if (!u.root_starting) start_root_session(2);
+    } else if (action == "shutdown_ok") {
+        confirm_shutdown();
+    } else if (action == "shutdown_cancel") {
+        if (!u.power_starting) u.mode = Mode::MAIN;
     }
 }
 
@@ -822,23 +862,44 @@ static void handle_key(SDL_Keycode sym, bool ctrl, bool alt, bool meta) {
     bool enter = (sym == SDLK_RETURN || sym == SDLK_KP_ENTER);
 
     if (u.mode == Mode::MAIN) {
+        if (sym == SDLK_w && !ctrl && !alt && !meta) {
+            u.power_buf.clear();
+            open_wifi_panel();
+            return;
+        }
         if (sym == SDLK_a && !ctrl && !alt && !meta) {
             auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(now - u.seq_last).count();
             if (gap > 1800) u.seq_count = 0;
             if (u.seq_count < 8) ++u.seq_count;
             u.seq_last = now;
+        }
+        if (sym >= SDLK_a && sym <= SDLK_z && !ctrl && !alt && !meta) {
+            auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(now - u.power_last).count();
+            if (gap > 2500) u.power_buf.clear();
+            u.power_buf.push_back(static_cast<char>('a' + (sym - SDLK_a)));
+            if (u.power_buf.size() > 24) u.power_buf.erase(0, u.power_buf.size() - 24);
+            u.power_last = now;
+            if (sym != SDLK_a) u.seq_count = 0;
             return;
         }
         if (enter) {
             if (u.seq_count >= 8) {
                 u.seq_count = 0;
+                u.power_buf.clear();
                 open_root_password();
+                return;
+            }
+            if (u.power_buf == "apagar") {
+                open_shutdown_confirm();
                 return;
             }
             if (u.wifi_focus) open_wifi_panel();
             return;
         }
-        if (!is_modifier_key(sym)) u.seq_count = 0;
+        if (!is_modifier_key(sym)) {
+            u.seq_count = 0;
+            u.power_buf.clear();
+        }
         if (sym == SDLK_TAB) {
             u.wifi_focus = !u.wifi_focus;
             return;
@@ -846,6 +907,18 @@ static void handle_key(SDL_Keycode sym, bool ctrl, bool alt, bool meta) {
         if (sym == SDLK_w) {
             open_wifi_panel();
             return;
+        }
+        return;
+    }
+
+    if (u.mode == Mode::SHUTDOWN_CONFIRM) {
+        if (sym == SDLK_ESCAPE) {
+            if (!u.power_starting) u.mode = Mode::MAIN;
+        } else if (sym == SDLK_LEFT || sym == SDLK_RIGHT || sym == SDLK_TAB || sym == SDLK_UP || sym == SDLK_DOWN) {
+            if (!u.power_starting) u.power_sel = (u.power_sel + 1) % 2;
+        } else if (enter) {
+            if (u.power_sel == 0) confirm_shutdown();
+            else if (!u.power_starting) u.mode = Mode::MAIN;
         }
         return;
     }
@@ -1333,6 +1406,50 @@ static void draw_root_menu(SkCanvas *c, float W, float H) {
     if (!u.root_starting) add_hit(cx_btn, cy_btn, cw, ch, act);
 }
 
+static void draw_shutdown_modal(SkCanvas *c, float W, float H) {
+    auto &u = g_ui;
+    draw_modal_overlay(c, W, H);
+    const float mw = 540.0f;
+    const float mh = 272.0f;
+    const float mx = (W - mw) / 2.0f;
+    const float my = (H - mh) / 2.0f;
+    draw_shadow_card(c, mx, my, mw, mh, 14.0f, COL_BLANCO);
+    stroke_round(c, mx, my, mw, mh, 14.0f, COL_GRIS2, 1.0f);
+    draw_text(c, "¿Apagar el ordenador?", mx + 28.0f, my + 48.0f,
+              TextStyle{22.0f, COL_NEGRO, false, 0, mw - 56.0f, true});
+    draw_text(c, "Se detendrá el servicio de roaming y no se sincronizarán",
+              mx + 28.0f, my + 84.0f, TextStyle{14.5f, COL_GRIS5, false, 0, mw - 56.0f});
+    draw_text(c, "datos con otros ordenadores.",
+              mx + 28.0f, my + 106.0f, TextStyle{14.5f, COL_GRIS5, false, 0, mw - 56.0f});
+    draw_text(c, "Los datos de las sesiones abiertas se guardarán antes de apagar.",
+              mx + 28.0f, my + 134.0f, TextStyle{14.5f, COL_GRIS5, false, 0, mw - 56.0f});
+    if (!u.power_error.empty()) {
+        draw_text(c, u.power_error, mx + 28.0f, my + 164.0f,
+                  TextStyle{13.5f, COL_ROJO, false, 0, mw - 56.0f});
+    } else if (u.power_starting) {
+        draw_text(c, "Apagando el ordenador…", mx + 28.0f, my + 164.0f,
+                  TextStyle{14.0f, COL_GRIS4, false, 0, mw - 56.0f});
+    }
+    const float by = my + mh - 64.0f;
+    const float bw = 140.0f;
+    const float bh = 40.0f;
+    const float no_x = mx + mw - 28.0f - bw;
+    const float ok_x = no_x - 12.0f - bw;
+    bool ok_sel = (u.power_sel == 0);
+    bool no_sel = (u.power_sel == 1);
+    if (ok_sel) stroke_round(c, ok_x, by, bw, bh, 8.0f, COL_VERDE, 1.8f);
+    fill_round(c, ok_x, by, bw, bh, 8.0f, u.power_starting ? COL_GRIS2 : (ok_sel ? SkColorSetRGB(0xea, 0xfc, 0xee) : COL_BLANCO));
+    draw_text(c, "Apagar", ok_x + bw / 2.0f, by + 26.0f,
+              TextStyle{15.0f, u.power_starting ? COL_GRIS4 : COL_NEGRO, false, 1, 0.0f, true});
+    if (!u.power_starting) add_hit(ok_x, by, bw, bh, "shutdown_ok");
+    if (no_sel) stroke_round(c, no_x, by, bw, bh, 8.0f, COL_VERDE, 1.8f);
+    fill_round(c, no_x, by, bw, bh, 8.0f, no_sel ? SkColorSetRGB(0xea, 0xfc, 0xee) : COL_BLANCO);
+    stroke_round(c, no_x, by, bw, bh, 8.0f, COL_GRIS2, 1.2f);
+    draw_text(c, "Cancelar", no_x + bw / 2.0f, by + 26.0f,
+              TextStyle{15.0f, u.power_starting ? COL_GRIS3 : COL_NEGRO, false, 1});
+    if (!u.power_starting) add_hit(no_x, by, bw, bh, "shutdown_cancel");
+}
+
 static void draw_ui(SkCanvas *c, float W, float H) {
     auto &u = g_ui;
     // Fondo AEDM blanco.
@@ -1357,6 +1474,9 @@ static void draw_ui(SkCanvas *c, float W, float H) {
     } else if (u.mode == Mode::ROOT_MENU) {
         draw_main(c, W, H);
         draw_root_menu(c, W, H);
+    } else if (u.mode == Mode::SHUTDOWN_CONFIRM) {
+        draw_main(c, W, H);
+        draw_shutdown_modal(c, W, H);
     }
 }
 
@@ -1505,6 +1625,10 @@ int main() {
             if (g_ui.mode == Mode::MAIN && g_ui.seq_count > 0) {
                 auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_ui.seq_last).count();
                 if (gap > 1800) g_ui.seq_count = 0;
+            }
+            if (g_ui.mode == Mode::MAIN && !g_ui.power_buf.empty()) {
+                auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_ui.power_last).count();
+                if (gap > 2500) g_ui.power_buf.clear();
             }
         }
 

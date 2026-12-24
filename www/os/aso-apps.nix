@@ -16,10 +16,95 @@ let
     #!${pkgs.runtimeShell}
     exec ${pkgs.google-chrome}/bin/google-chrome-stable \
       --ozone-platform=wayland \
+      --no-first-run \
+      --no-default-browser-check \
       --process-per-site \
       --enable-features=VaapiVideoDecoder,VaapiVideoDecodeLinuxGL \
       "$@"
   '';
+
+  # Notion (Electron) carga el módulo nativo sharp, que enlaza con
+  # libstdc++.so.6; en NixOS no existe /usr/lib y hay que dárselo por
+  # LD_LIBRARY_PATH.
+  notion-electron-aso = pkgs.writeScriptBin "notion-electron-aso" ''
+    #!${pkgs.runtimeShell}
+    export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    exec ${pkgs.notion-electron}/bin/notion-electron "$@"
+  '';
+
+
+  # «Buscar e Instalar»: spotlight nativo (Skia + SDL2).
+  buscar-e-instalar-bin = pkgs.stdenv.mkDerivation {
+    pname = "buscar-e-instalar";
+    version = "1.0.0";
+    src = ./assets/buscar-e-instalar.cpp;
+    dontUnpack = true;
+    nativeBuildInputs = [ pkgs.pkg-config ];
+    buildInputs = [
+      pkgs.skia
+      pkgs.SDL2
+      pkgs.SDL2.dev
+      pkgs.nlohmann_json
+    ];
+    env.PKG_CONFIG_PATH = "${pkgs.SDL2.dev}/lib/pkgconfig:${pkgs.skia}/lib/pkgconfig";
+    buildPhase = ''
+      runHook preBuild
+      mkdir -p build
+      c++ -std=c++20 -O2 -pthread -Wall -Wextra -Wno-unused-parameter \
+        -DASO_FONT_MAIN='"${./assets/fonts/SchibstedGrotesk-Variable.ttf}"' \
+        -DASO_FONT_TITLE='"${./assets/fonts/StickNoBills-Variable.ttf}"' \
+        -I${pkgs.nlohmann_json}/include \
+        "$src" -o build/buscar-e-instalar \
+        $(pkg-config --cflags --libs sdl2 skia)
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 build/buscar-e-instalar "$out/bin/buscar-e-instalar"
+      runHook postInstall
+    '';
+    meta.mainProgram = "buscar-e-instalar";
+  };
+
+  buscar-e-instalar = pkgs.writeScriptBin "buscar-e-instalar" ''
+    #!${pkgs.runtimeShell}
+    export MALLOC_ARENA_MAX=2
+    export PATH=/run/current-system/sw/bin:/run/wrappers/bin:${lib.makeBinPath [
+      pkgs.curl
+      pkgs.flatpak
+      pkgs.glib
+      pkgs.xdg-utils
+      pkgs.coreutils
+      pkgs.bash
+    ]}
+    exec ${buscar-e-instalar-bin}/bin/buscar-e-instalar "$@"
+  '';
+
+  aso-buscar-data = pkgs.runCommand "aso-buscar-data" { } ''
+    install -Dm444 ${./assets/buscar-apps.json} $out/share/aso-buscar/apps.json
+    mkdir -p $out/share/aso-buscar
+    cp -r ${./assets/buscar-icons} $out/share/aso-buscar/icons
+    chmod -R u+rwX,go+rX $out/share/aso-buscar/icons
+    install -Dm644 ${./assets/buscar-e-instalar.desktop} $out/share/applications/buscar-e-instalar.desktop
+  '';
+
+  aso-hotkey = pkgs.stdenv.mkDerivation {
+    pname = "aso-hotkey";
+    version = "1.0.0";
+    src = ./assets/aso-hotkey.c;
+    dontUnpack = true;
+    buildPhase = ''
+      runHook preBuild
+      $CC -O2 -Wall -Wextra "$src" -o aso-hotkey
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 aso-hotkey "$out/bin/aso-hotkey"
+      runHook postInstall
+    '';
+    meta.mainProgram = "aso-hotkey";
+  };
 
   # Desktop entries que ocultan apps que no queremos en el launchpad.
   aso-hidden-apps = pkgs.runCommand "aso-hidden-apps" { } ''
@@ -87,5 +172,6 @@ APP="$(affinity_dir)"'
   };
 in
 {
-  inherit aso-branding aso-hidden-apps affinity-studio artcraft-launcher google-chrome-aso;
+  inherit aso-branding aso-hidden-apps affinity-studio artcraft-launcher google-chrome-aso notion-electron-aso
+    buscar-e-instalar aso-buscar-data aso-hotkey;
 }

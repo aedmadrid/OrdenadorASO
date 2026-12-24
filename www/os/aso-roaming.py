@@ -15,6 +15,7 @@ persona) y al cerrar sesión se vuelve a cifrar y se borran home y usuario.
 from __future__ import annotations
 
 import ctypes
+import fnmatch
 import grp
 import hashlib
 import hmac
@@ -42,14 +43,95 @@ from urllib.parse import quote, urlparse
 
 RETENTION_DAYS = int(os.environ.get("ASO_RETENTION_DAYS", "30"))
 LOCK = threading.RLock()
+# Cachés y apps locales que NUNCA se sincronizan por roaming. Las apps
+# instaladas desde «Buscar e Instalar» (AppImages, Flatpaks, web apps) tampoco
+# viajan entre PCs: cada equipo las instala en su ámbito de usuario.
 TAR_EXCLUDES = [
     ".cache",
+    ".cache/*",
     ".local/share/Trash",
-    ".config/chromium/*/Cache",
-    ".config/chromium/*/Code Cache",
-    ".config/chromium/*/GPUCache",
-    ".mozilla/firefox/*/cache2",
+    ".local/share/Trash/*",
     ".Trash-*",
+    ".thumbnails",
+    ".thumbnails/*",
+    # Navegadores
+    ".config/google-chrome/*/Cache",
+    ".config/google-chrome/*/Cache/*",
+    ".config/google-chrome/*/Code Cache",
+    ".config/google-chrome/*/Code Cache/*",
+    ".config/google-chrome/*/GPUCache",
+    ".config/google-chrome/*/GPUCache/*",
+    ".config/google-chrome/*/GrShaderCache",
+    ".config/google-chrome/*/GrShaderCache/*",
+    ".config/google-chrome/*/ShaderCache",
+    ".config/google-chrome/*/ShaderCache/*",
+    ".config/google-chrome/*/DawnCache",
+    ".config/google-chrome/*/DawnCache/*",
+    ".config/google-chrome/*/DawnGraphiteCache",
+    ".config/google-chrome/*/DawnGraphiteCache/*",
+    ".config/google-chrome/*/DawnWebGPUCache",
+    ".config/google-chrome/*/Service Worker/CacheStorage",
+    ".config/google-chrome/*/Service Worker/CacheStorage/*",
+    ".config/google-chrome/*/Service Worker/ScriptCache",
+    ".config/google-chrome/*/Service Worker/ScriptCache/*",
+    ".config/google-chrome/Crash Reports",
+    ".config/google-chrome/Crash Reports/*",
+    ".config/google-chrome/BrowserMetrics",
+    ".config/google-chrome/BrowserMetrics/*",
+    ".config/google-chrome/component_crx_cache",
+    ".config/google-chrome/component_crx_cache/*",
+    ".config/google-chrome/Variations*",
+    ".config/google-chrome/Singleton*",
+    ".config/chromium/*/Cache",
+    ".config/chromium/*/Cache/*",
+    ".config/chromium/*/Code Cache",
+    ".config/chromium/*/Code Cache/*",
+    ".config/chromium/*/GPUCache",
+    ".config/chromium/*/GPUCache/*",
+    ".config/chromium/*/Service Worker/CacheStorage",
+    ".config/chromium/*/Service Worker/CacheStorage/*",
+    ".config/notion-electron/GPUPersistentCache",
+    ".config/notion-electron/GPUPersistentCache/*",
+    ".config/notion-electron/Crashpad",
+    ".config/notion-electron/Crashpad/*",
+    ".config/notion-electron/Cache",
+    ".config/notion-electron/Cache/*",
+    ".config/notion-electron/Singleton*",
+    ".config/*/Cache",
+    ".config/*/Cache/*",
+    ".config/*/GPUCache",
+    ".config/*/GPUCache/*",
+    ".config/*/Code Cache",
+    ".config/*/Code Cache/*",
+    ".config/*/Crashpad",
+    ".config/*/Crashpad/*",
+    ".mozilla/firefox/*/cache2",
+    ".mozilla/firefox/*/startupCache",
+    ".thunderbird/*/cache2",
+    # Cachés de herramientas
+    ".npm/_cacache",
+    ".cargo/registry/cache",
+    ".rustup/downloads",
+    ".rustup/tmp",
+    # Apps de «Buscar e Instalar» (no se sincronizan)
+    "Aplicaciones",
+    "Aplicaciones/*",
+    "Applications",
+    "Applications/*",
+    ".local/share/flatpak",
+    ".local/share/flatpak/*",
+    ".var",
+    ".var/*",
+    ".config/aso-webapps",
+    ".config/aso-webapps/*",
+    ".config/aso-buscar",
+    ".config/aso-buscar/*",
+    ".local/share/applications/aso-appimage-*",
+    ".local/share/applications/aso-web-*",
+    ".local/share/artcraft*",
+    ".local/share/storyteller*",
+    ".local/bin/artcraft*",
+    ".config/artcraft*",
 ]
 ARCHIVE_MAGIC = b"ASOHOME1"
 
@@ -266,6 +348,207 @@ def extract_home_tar(tar_path: Path, local_user: str) -> None:
         shutil.rmtree(home, ignore_errors=True)
         raise RuntimeError(f"tar falló: {res.stderr.strip()}")
     ensure_home_ownership(local_user)
+
+
+def is_cache_rel(rel: str) -> bool:
+    rel = rel.strip("/")
+    if not rel:
+        return False
+    parts = rel.split("/")
+    for i in range(1, len(parts) + 1):
+        sub = "/".join(parts[:i])
+        for pat in TAR_EXCLUDES:
+            if fnmatch.fnmatchcase(sub, pat):
+                return True
+    return False
+
+
+def is_settings_rel(rel: str) -> bool:
+    rel = rel.strip("/")
+    if rel == ".config" or rel.startswith(".config/"):
+        return True
+    # Dotfiles de configuración en la raíz (~/.bashrc, ~/.profile…).
+    return "/" not in rel and rel.startswith(".")
+
+
+def _file_digest(path: Path) -> str:
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+    except OSError:
+        return "error:" + str(path)
+    return h.hexdigest()
+
+
+def _copy_tree_entry(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.is_symlink():
+        target = os.readlink(src)
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        os.symlink(target, dst)
+        return
+    shutil.copy2(src, dst)
+
+
+def _dated_name(rel: str, mtime: float, attempt: int = 0) -> str:
+    directory, name = os.path.split(rel)
+    stem, ext = os.path.splitext(name)
+    dt = datetime.fromtimestamp(mtime).astimezone()
+    stamp = dt.strftime("%Y-%m-%d")
+    if attempt == 1:
+        stamp = dt.strftime("%Y-%m-%d_%H%M%S")
+    elif attempt > 1:
+        stamp = dt.strftime("%Y-%m-%d_%H%M%S") + f"_{attempt}"
+    new_name = f"{stem}_{stamp}{ext}" if ext else f"{name}_{stamp}"
+    return os.path.join(directory, new_name) if directory else new_name
+
+
+def _tree_digest(root: Path) -> str:
+    h = hashlib.sha256()
+    for base, dirs, files in os.walk(root, followlinks=False):
+        relbase = os.path.relpath(base, root)
+        if relbase == ".":
+            relbase = ""
+        dirs[:] = sorted(d for d in dirs if not is_cache_rel(os.path.join(relbase, d)))
+        for fname in sorted(files):
+            rel = os.path.join(relbase, fname) if relbase else fname
+            if is_cache_rel(rel):
+                continue
+            full = Path(base) / fname
+            try:
+                st = full.lstat()
+            except OSError:
+                continue
+            if full.is_symlink():
+                h.update(b"L")
+                h.update(rel.encode("utf-8", "surrogateescape"))
+                h.update(os.readlink(full).encode("utf-8", "surrogateescape"))
+            else:
+                h.update(b"F")
+                h.update(rel.encode("utf-8", "surrogateescape"))
+                h.update(str(st.st_size).encode())
+    return h.hexdigest()
+
+
+def extract_archive_to_dir(tar_path: Path, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    cmd = ["tar", "--zstd", "-xf", str(tar_path), "-C", str(dest), "--no-same-owner"]
+    for pattern in TAR_EXCLUDES:
+        cmd.append(f"--exclude={pattern}")
+    res = run(cmd)
+    if res.returncode != 0:
+        raise RuntimeError(f"tar falló: {res.stderr.strip()}")
+
+
+def merge_home_trees(sources: list[Path], dest: Path) -> None:
+    """Fusiona árboles de home en conflicto.
+
+    - Ajustes (.config y dotfiles): gana el archivo MÁS VIEJO (mtime menor).
+    - Datos: se fusionan; si el mismo nombre tiene contenidos distintos, el
+      más reciente conserva el nombre y los duplicados se renombran añadiendo
+      la fecha antes de la extensión.
+    """
+    dest.mkdir(parents=True, exist_ok=True)
+    files_by_rel: dict[str, list[Path]] = {}
+    dirs: set[str] = set()
+    for src in sources:
+        for base, dirnames, filenames in os.walk(src, followlinks=False):
+            relbase = os.path.relpath(base, src)
+            if relbase == ".":
+                relbase = ""
+            kept = []
+            for d in dirnames:
+                rel = os.path.join(relbase, d) if relbase else d
+                if is_cache_rel(rel):
+                    continue
+                kept.append(d)
+                if not (Path(base) / d).is_symlink():
+                    dirs.add(rel)
+            dirnames[:] = kept
+            for fname in filenames:
+                rel = os.path.join(relbase, fname) if relbase else fname
+                if is_cache_rel(rel):
+                    continue
+                files_by_rel.setdefault(rel, []).append(Path(base) / fname)
+    for rel in sorted(dirs, key=lambda x: (x.count("/"), x)):
+        try:
+            (dest / rel).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    for rel in sorted(files_by_rel):
+        candidates: list[tuple[str, float, Path]] = []
+        for path in files_by_rel[rel]:
+            try:
+                mtime = path.lstat().st_mtime
+            except OSError:
+                continue
+            if path.is_symlink():
+                digest = "link:" + os.readlink(path)
+            else:
+                digest = _file_digest(path)
+            candidates.append((digest, mtime, path))
+        if not candidates:
+            continue
+        by_digest: dict[str, tuple[float, Path]] = {}
+        for digest, mtime, path in candidates:
+            if digest not in by_digest or mtime > by_digest[digest][0]:
+                by_digest[digest] = (mtime, path)
+        if len(by_digest) == 1:
+            _, path = next(iter(by_digest.values()))
+            _copy_tree_entry(path, dest / rel)
+            continue
+        if is_settings_rel(rel):
+            # Ajustes en conflicto: usar la versión más vieja.
+            _, path = min(by_digest.values(), key=lambda item: item[0])
+            _copy_tree_entry(path, dest / rel)
+            continue
+        ordered = sorted(by_digest.values(), key=lambda item: item[0], reverse=True)
+        _copy_tree_entry(ordered[0][1], dest / rel)
+        for mtime, path in ordered[1:]:
+            attempt = 0
+            while True:
+                new_rel = _dated_name(rel, mtime, attempt)
+                target = dest / new_rel
+                if not target.exists() and not target.is_symlink():
+                    _copy_tree_entry(path, target)
+                    break
+                attempt += 1
+                if attempt > 50:
+                    break
+
+
+def merge_conflict_sources(profile_id: str, encrypted_sources: list[Path], username: str, display_name: str) -> None:
+    tmpdir = Path(tempfile.mkdtemp(prefix="aso-merge-", dir=str(STORAGE_DIR)))
+    try:
+        trees: list[Path] = []
+        for idx, arch in enumerate(encrypted_sources):
+            tar_path = tmpdir / f"src{idx}.tar.zst"
+            tree = tmpdir / f"src{idx}"
+            decrypt_file(arch, tar_path, profile_id)
+            extract_archive_to_dir(tar_path, tree)
+            trees.append(tree)
+        # Si todos tienen el mismo contenido, no hay conflicto real.
+        unique: list[Path] = []
+        seen: set[str] = set()
+        for tree in trees:
+            digest = _tree_digest(tree)
+            if digest not in seen:
+                seen.add(digest)
+                unique.append(tree)
+        local_user = local_user_for(profile_id)
+        create_linux_user(profile_id, username, display_name)
+        home = home_of(local_user)
+        if home.exists():
+            shutil.rmtree(home)
+        home.mkdir(parents=True, exist_ok=True)
+        os.chmod(home, 0o700)
+        merge_home_trees(unique, home)
+        ensure_home_ownership(local_user)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 # ── Cuentas Linux ───────────────────────────────────────────────────────────
@@ -613,42 +896,116 @@ def prepare_session(profile_id: str, username: str = "", display_name: str = "")
             return {"ok": False, "error": "active_elsewhere", "active_on": active_on}
 
         arch = archive_file(local_user)
-        if meta and arch.exists():
-            try:
-                open_local_archive(profile_id, username or meta.get("username", ""), display_name or meta.get("display_name", ""))
+        local_exists = bool(meta and arch.exists())
+
+        # Reunir todas las copias disponibles (local + otros PCs) para detectar
+        # conflictos de roaming.
+        peer_candidates: list[tuple[str, dict[str, Any]]] = []
+        for peer in peers():
+            status, data = peer_json("GET", peer, f"/peer/user/{quote(profile_id)}")
+            if status != 200 or not data.get("exists"):
+                continue
+            if data.get("node_id") == NODE_ID:
+                continue
+            if data.get("active"):
+                continue
+            peer_candidates.append((peer, data))
+
+        sources: list[dict[str, Any]] = []
+        tmpdir: Path | None = None
+        try:
+            if local_exists:
+                sources.append({"kind": "local", "path": arch, "peer": None, "token": ""})
+            if peer_candidates:
+                tmpdir = Path(tempfile.mkdtemp(prefix="aso-sync-", dir=str(STORAGE_DIR)))
+                for idx, (peer, _data) in enumerate(peer_candidates):
+                    dest = tmpdir / f"peer{idx}.enc"
+                    try:
+                        token = download_archive_from_peer(peer, profile_id, dest)
+                        sources.append({"kind": "peer", "path": dest, "peer": peer, "token": token})
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"no se pudo descargar copia de {profile_id} desde {peer}: {exc}")
+
+            if local_exists and not peer_candidates:
+                open_local_archive(
+                    profile_id,
+                    username or (meta or {}).get("username", ""),
+                    display_name or (meta or {}).get("display_name", ""),
+                )
                 source = "local-archive"
-            except Exception as exc:
-                # No borrar el archivo cifrado ni los metadatos: es la única
-                # copia de los datos del usuario. Se reintentará al reabrir.
-                log(f"fallo abriendo archivo local de {profile_id}: {exc}")
-                remove_linux_account(local_user)
-                return {"ok": False, "error": "decrypt_failed", "detail": str(exc)}
-        else:
-            source_peer, source_meta = find_source_peer(profile_id)
-            if source_peer and source_meta:
-                try:
-                    token = download_archive_from_peer(source_peer, profile_id, arch)
-                    open_local_archive(profile_id, username, display_name)
-                    peer_json(
-                        "POST",
-                        source_peer,
-                        f"/peer/transfer_complete/{quote(profile_id)}",
-                        {"token": token},
-                    )
-                    source = f"peer:{source_peer}"
-                except Exception as exc:
-                    log(f"fallo transfiriendo {profile_id} desde {source_peer}: {exc}")
-                    # Solo se borra lo parcial; el emisor conserva su copia
-                    # hasta recibir transfer_complete.
-                    arch.unlink(missing_ok=True)
+            elif local_exists and not any(s["kind"] == "peer" for s in sources):
+                # Había copias en peers pero no se pudo bajar ninguna: abrir local.
+                open_local_archive(
+                    profile_id,
+                    username or (meta or {}).get("username", ""),
+                    display_name or (meta or {}).get("display_name", ""),
+                )
+                source = "local-archive"
+            elif not sources:
+                if peer_candidates:
                     remove_linux_account(local_user)
-                    if profile_file(profile_id).exists() and not meta:
-                        profile_file(profile_id).unlink(missing_ok=True)
-                    return {"ok": False, "error": "transfer_failed", "detail": str(exc)}
-            else:
+                    return {"ok": False, "error": "transfer_failed", "detail": "sin copia accesible"}
                 if meta:
                     purge_local(profile_id)
                 create_linux_user(profile_id, username, display_name)
+            elif len(sources) == 1 and sources[0]["kind"] == "peer":
+                peer = str(sources[0]["peer"])
+                token = str(sources[0]["token"])
+                shutil.copy2(sources[0]["path"], arch)
+                try:
+                    open_local_archive(
+                        profile_id,
+                        username or (meta or {}).get("username", ""),
+                        display_name or (meta or {}).get("display_name", ""),
+                    )
+                    peer_json(
+                        "POST",
+                        peer,
+                        f"/peer/transfer_complete/{quote(profile_id)}",
+                        {"token": token},
+                    )
+                    source = f"peer:{peer}"
+                except Exception as exc:  # noqa: BLE001
+                    log(f"fallo abriendo {profile_id} desde {peer}: {exc}")
+                    arch.unlink(missing_ok=True)
+                    remove_linux_account(local_user)
+                    return {"ok": False, "error": "transfer_failed", "detail": str(exc)}
+            elif len(sources) == 1 and sources[0]["kind"] == "local":
+                open_local_archive(
+                    profile_id,
+                    username or (meta or {}).get("username", ""),
+                    display_name or (meta or {}).get("display_name", ""),
+                )
+                source = "local-archive"
+            else:
+                # Conflicto: varias copias del mismo perfil. Fusionar ajustes
+                # (gana el más viejo) y datos (duplicados con fecha).
+                try:
+                    merge_conflict_sources(
+                        profile_id,
+                        [Path(str(s["path"])) for s in sources],
+                        username or (meta or {}).get("username", ""),
+                        display_name or (meta or {}).get("display_name", ""),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log(f"fallo fusionando copias de {profile_id}: {exc}")
+                    remove_linux_account(local_user)
+                    return {"ok": False, "error": "merge_failed", "detail": str(exc)}
+                for s in sources:
+                    if s["kind"] == "peer" and s["peer"] and s["token"]:
+                        try:
+                            peer_json(
+                                "POST",
+                                str(s["peer"]),
+                                f"/peer/transfer_complete/{quote(profile_id)}",
+                                {"token": str(s["token"])},
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            log(f"no se pudo purgar la copia de {profile_id} en {s['peer']}: {exc}")
+                source = "merge"
+        finally:
+            if tmpdir is not None:
+                shutil.rmtree(tmpdir, ignore_errors=True)
 
         meta = {
             "profile_id": profile_id,
@@ -1096,6 +1453,17 @@ class ControlHandler(socketserver.StreamRequestHandler):
             res = bt_pair(str(req.get("mac", "")))
         elif action == "root_auth":
             res = root_auth(str(req.get("password", "")))
+        elif action == "poweroff":
+            # Apagado oculto del greeter: se para el roaming y se apaga.
+            def _do_poweroff() -> None:
+                time.sleep(0.6)
+                try:
+                    run(["systemctl", "poweroff"])
+                except Exception as exc:  # noqa: BLE001
+                    log(f"fallo apagando: {exc}")
+            log("apagado solicitado desde el greeter")
+            threading.Thread(target=_do_poweroff, daemon=True).start()
+            res = {"ok": True}
         else:
             res = {"ok": False, "error": "accion_desconocida"}
         try:

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Buscar e Instalar
+Comment=Spotlight: archivos, apps, AppImages, web, Flatpak y Duck.ai
+Exec=buscar-e-instalar
+Icon=system-search
+Terminal=false
+Categories=Utility;System;
+StartupNotify=false
+StartupWMClass=buscar-e-instalar

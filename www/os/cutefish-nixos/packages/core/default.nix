@@ -35,7 +35,7 @@ stdenv.mkDerivation (finalAttrs: {
   };
 
   # ASOLinux: carpetas XDG en español (Escritorio, Documentos, Descargas…).
-  patches = [ ./aso-xdg-es.patch ];
+  patches = [ ./aso-xdg-es.patch ./aso-no-polkit-agent.patch ];
 
   # Everything that assumes an FHS layout. The Debian-only bits are left
   # alone (see locales/ below): those services are simply not enabled by the

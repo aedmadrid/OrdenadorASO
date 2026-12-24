@@ -1,0 +1,58 @@
+diff --git a/src/shell/dock/dock.cpp b/src/shell/dock/dock.cpp
+index 53a3141..9348477 100644
+--- a/src/shell/dock/dock.cpp
++++ b/src/shell/dock/dock.cpp
+@@ -59,6 +59,16 @@ bool Dock::registerService()
+                       dbus::ArgumentNames{{"enabled"}, {}});
+     object->addMethod("setMagnifiedIconSize", [this](int32_t size) { m_settings.setMagnifiedIconSize(size); },
+                       dbus::ArgumentNames{{"size"}, {}});
++    // ASOLinux: «Buscar e Instalar» añade y quita accesos del dock en vivo.
++    object->addMethod("pinApplication", [this](const std::string &desktop) {
++        m_applications.addItem(desktop);
++    }, dbus::ArgumentNames{{"desktop"}, {}});
++    object->addMethod("unpinApplication", [this](const std::string &desktop) {
++        m_applications.removeItem(desktop);
++    }, dbus::ArgumentNames{{"desktop"}, {}});
++    object->addMethod("isPinned", [this](const std::string &desktop) {
++        return m_applications.isDesktopPinned(desktop);
++    }, dbus::ArgumentNames{{"desktop"}, {"pinned"}});
+     if (!object->publish() || !m_bus->requestName("org.cutefish.Dock", dbus::Connection::DoNotQueue)) {
+         CF_WARNING(cfDock) << "Cannot own org.cutefish.Dock";
+         return false;
+diff --git a/src/shell/menubar/app_menus_model.cpp b/src/shell/menubar/app_menus_model.cpp
+index 88b15e1..3625c02 100644
+--- a/src/shell/menubar/app_menus_model.cpp
++++ b/src/shell/menubar/app_menus_model.cpp
+@@ -101,18 +101,12 @@ void AppMenusModel::buildUserMenu()
+     menu.addItem(tr("Settings"), [shell] { shell->openSettings(); });
+     menu.addSeparator();
+     PowerActions *power = m_power;
+-    menu.addItem(tr("Suspend"), [power] {
+-        if (power)
+-            power->suspend();
+-    });
++    // ASOLinux: público; apagar solo está oculto en el greeter (escribir
++    // «apagar»), así que aquí solo se ofrece reiniciar.
+     menu.addItem(tr("Restart"), [power] {
+         if (power)
+             power->request(PowerActions::Reboot);
+     });
+-    menu.addItem(tr("Shutdown"), [power] {
+-        if (power)
+-            power->request(PowerActions::Shutdown);
+-    });
+     menu.addSeparator();
+     menu.addItem(tr("Lock screen"), [power] {
+         if (power)
+diff --git a/src/shell/menubar/menu_bar.cpp b/src/shell/menubar/menu_bar.cpp
+index 6e090cf..c11e2af 100644
+--- a/src/shell/menubar/menu_bar.cpp
++++ b/src/shell/menubar/menu_bar.cpp
+@@ -120,7 +120,6 @@ bool MenuBar::registerServices()
+         // own methods act at once.
+         object->addMethod("requestLogout", [this] { m_powerActions.request(PowerActions::Logout); });
+         object->addMethod("requestReboot", [this] { m_powerActions.request(PowerActions::Reboot); });
+-        object->addMethod("requestShutdown", [this] { m_powerActions.request(PowerActions::Shutdown); });
+         if (!object->publish() || !m_bus->requestName("org.cutefish.MenuBar", dbus::Connection::DoNotQueue)) {
+             CF_WARNING(cfMenuBar) << "Cannot own org.cutefish.MenuBar";
+             return false;

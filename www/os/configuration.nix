@@ -131,15 +131,18 @@ in
     packages = with pkgs; [ ];
   };
 
-  services.printing.enable = true;
+  # Impresión desactivada (el acceso de impresión queda oculto): ahorra CUPS y
+  # cups-browsed en equipos muy justos de RAM.
+  services.printing.enable = false;
+  # Flatpak (las apps se instalan siempre en ámbito usuario con --user).
+  services.flatpak.enable = true;
+  # AppImages descargadas por «Buscar e Instalar» (appimage-run + binfmt).
+  programs.appimage.enable = true;
+  # Audio por ALSA directo: sin PipeWire/WirePlumber (ahorra ~20 MB en reposo
+  # en equipos de 4 GB; el módulo de Cutefish los activaba por defecto).
   services.pulseaudio.enable = false;
-  security.rtkit.enable = true;
-  services.pipewire = {
-    enable = true;
-    alsa.enable = true;
-    alsa.support32Bit = true;
-    pulse.enable = true;
-  };
+  security.rtkit.enable = false;
+  services.pipewire.enable = false;
 
   nixpkgs.config.allowUnfree = true;
   # Broadcom BCM4360 (Wi-Fi 802.11ac del Mac mini 2014 / Macmini7,1) solo lo
@@ -167,7 +170,9 @@ in
     "vm.swappiness" = 180;
     "vm.page-cluster" = 0;
     "vm.watermark_boost_factor" = 0;
-    "vm.watermark_scale_factor" = 125;
+    # 10 (valor por defecto) en vez de 125: reduce el agua reservada del
+    # kernel y deja más memoria disponible en equipos de 4 GB.
+    "vm.watermark_scale_factor" = 10;
   };
   services.fstrim.enable = true;
 
@@ -195,8 +200,13 @@ in
     google-chrome
     apps.google-chrome-aso
     notion-electron
+    apps.notion-electron-aso
     apps.affinity-studio
     apps.artcraft-launcher
+    apps.buscar-e-instalar
+    apps.aso-buscar-data
+    apps.aso-hotkey
+    appimage-run
     (lib.hiPrio apps.aso-branding)
     (lib.hiPrio apps.aso-hidden-apps)
   ] ++ [
@@ -223,6 +233,35 @@ in
     PICTURES=Imágenes
     VIDEOS=Vídeos
   '';
+
+  # Recordatorios de calendario no arrancan solos (ahorro de RAM).
+  environment.etc."xdg/autostart/cutefish-calendar-reminders.desktop".text = ''
+    [Desktop Entry]
+    Type=Application
+    Name=Calendario (recordatorios desactivados)
+    Exec=/bin/true
+    Hidden=true
+    X-GNOME-Autostart-enabled=false
+  '';
+
+  # Catálogo e iconos de «Buscar e Instalar» en /etc (siempre enlazados).
+  environment.etc."aso-buscar/apps.json".source = ./assets/buscar-apps.json;
+  environment.etc."aso-buscar/icons".source = ./assets/buscar-icons;
+
+  # Arranque automático de «Buscar e Instalar» en segundo plano (Win/Cmd+Espacio).
+  environment.etc."xdg/autostart/aso-buscar-autostart.desktop".source =
+    ./assets/aso-buscar-autostart.desktop;
+
+  # Atajo global Win/Cmd+Espacio: demonio raíz que solo reenvía el aviso.
+  systemd.services.aso-hotkey = {
+    description = "ASO hotkey (Win/Cmd+Espacio abre Buscar e Instalar)";
+    wantedBy = [ "multi-user.target" ];
+    serviceConfig = {
+      ExecStart = "${apps.aso-hotkey}/bin/aso-hotkey";
+      Restart = "always";
+      RestartSec = 2;
+    };
+  };
 
   # Directorios persistentes de ASOLinux.
   systemd.tmpfiles.rules = [

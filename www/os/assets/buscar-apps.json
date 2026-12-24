@@ -1,0 +1,322 @@
+{
+  "appimages": [
+    {
+      "id": "obsidian",
+      "name": "Obsidian",
+      "description": "Notas Markdown y segundo cerebro",
+      "github": "obsidianmd/obsidian-releases",
+      "asset": ".AppImage",
+      "icon": "obsidian.png"
+    },
+    {
+      "id": "logseq",
+      "name": "Logseq",
+      "description": "Notas y base de conocimiento local",
+      "github": "logseq/logseq",
+      "asset": ".AppImage",
+      "icon": "logseq.png"
+    },
+    {
+      "id": "appflowy",
+      "name": "AppFlowy",
+      "description": "Espacio de trabajo y notas",
+      "github": "AppFlowy-IO/AppFlowy",
+      "asset": ".AppImage",
+      "icon": "appflowy.png"
+    },
+    {
+      "id": "zettlr",
+      "name": "Zettlr",
+      "description": "Editor Markdown para escritura académica",
+      "github": "Zettlr/Zettlr",
+      "asset": ".AppImage",
+      "icon": "zettlr.png"
+    },
+    {
+      "id": "joplin",
+      "name": "Joplin",
+      "description": "Notas y tareas sincronizables",
+      "github": "laurent22/joplin",
+      "asset": ".AppImage",
+      "icon": "joplin.png"
+    }
+  ],
+  "web": [
+    {
+      "id": "adobe-express",
+      "name": "Adobe Express",
+      "description": "Diseño gráfico y contenido web de Adobe",
+      "url": "https://express.adobe.com/",
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "icon": "adobe-express.png"
+    },
+    {
+      "id": "adobe-acrobat",
+      "name": "Adobe Acrobat",
+      "description": "PDF online de Adobe",
+      "url": "https://acrobat.adobe.com/",
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "icon": "adobe-acrobat.png"
+    },
+    {
+      "id": "adobe-firefly",
+      "name": "Adobe Firefly",
+      "description": "Generación de imágenes con IA de Adobe",
+      "url": "https://firefly.adobe.com/",
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "icon": "adobe-firefly.png"
+    },
+    {
+      "id": "adobe-creative-cloud",
+      "name": "Adobe Creative Cloud",
+      "description": "Archivos y servicios de Adobe",
+      "url": "https://creativecloud.adobe.com/",
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "icon": "adobe.png"
+    },
+    {
+      "id": "autocad-web",
+      "name": "AutoCAD (web)",
+      "description": "AutoCAD en el navegador",
+      "url": "https://web.autocad.com/",
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "icon": "autocad-web.png"
+    },
+    {
+      "id": "autodesk-fusion",
+      "name": "Autodesk Fusion",
+      "description": "CAD y fabricación de Autodesk",
+      "url": "https://fusion.online.autodesk.com/",
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "icon": "autodesk-fusion.png"
+    },
+    {
+      "id": "autodesk-viewer",
+      "name": "Autodesk Viewer",
+      "description": "Visor de planos y modelos 3D",
+      "url": "https://viewer.autodesk.com/",
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "icon": "autodesk-viewer.png"
+    },
+    {
+      "id": "spotify",
+      "name": "Spotify",
+      "description": "Música en streaming",
+      "url": "https://open.spotify.com/",
+      "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "icon": "spotify.png"
+    },
+    {
+      "id": "figma",
+      "name": "Figma",
+      "description": "Diseño de interfaces en equipo",
+      "url": "https://www.figma.com/",
+      "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "icon": "figma.png"
+    },
+    {
+      "id": "canva",
+      "name": "Canva",
+      "description": "Diseño gráfico online",
+      "url": "https://www.canva.com/",
+      "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "icon": "canva.png"
+    },
+    {
+      "id": "google-drive",
+      "name": "Google Drive",
+      "description": "Archivos en la nube de Google",
+      "url": "https://drive.google.com/",
+      "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "icon": "googledrive.png"
+    },
+    {
+      "id": "duck-ai",
+      "name": "Duck.ai (IA)",
+      "description": "Asistente de IA de DuckDuckGo",
+      "url": "https://duck.ai/",
+      "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "icon": "duck-ai.png"
+    },
+    {
+      "id": "chatgpt",
+      "name": "ChatGPT",
+      "description": "Asistente de IA de OpenAI",
+      "url": "https://chatgpt.com/",
+      "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "icon": "chatgpt.png"
+    },
+    {
+      "id": "claude",
+      "name": "Claude",
+      "description": "Asistente de IA de Anthropic",
+      "url": "https://claude.ai/",
+      "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "icon": "claude.png"
+    },
+    {
+      "id": "notion-web",
+      "name": "Notion (web)",
+      "description": "Notion en ventana propia",
+      "url": "https://www.notion.so/",
+      "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "icon": "notion-web.png"
+    },
+    {
+      "id": "perplexity",
+      "name": "Perplexity",
+      "description": "Buscador con IA",
+      "url": "https://www.perplexity.ai/",
+      "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "icon": "perplexity.png"
+    }
+  ],
+  "flatpaks": [
+    {
+      "id": "org.blender.Blender",
+      "name": "Blender",
+      "description": "Modelado 3D, animación y render",
+      "icon": "blender.png"
+    },
+    {
+      "id": "org.kde.krita",
+      "name": "Krita",
+      "description": "Pintura e ilustración digital",
+      "icon": "krita.png"
+    },
+    {
+      "id": "md.obsidian.Obsidian",
+      "name": "Obsidian",
+      "description": "Notas Markdown",
+      "icon": "obsidian.png"
+    },
+    {
+      "id": "com.spotify.Client",
+      "name": "Spotify",
+      "description": "Música en streaming",
+      "icon": "spotify.png"
+    },
+    {
+      "id": "org.gimp.GIMP",
+      "name": "GIMP",
+      "description": "Edición de imágenes",
+      "icon": "gimp.png"
+    },
+    {
+      "id": "org.inkscape.Inkscape",
+      "name": "Inkscape",
+      "description": "Diseño vectorial",
+      "icon": "inkscape.png"
+    }
+  ],
+  "artcraft": [
+    {
+      "id": "photocraft",
+      "name": "PhotoCraft",
+      "description": "Editor de imágenes (alternativa a Photoshop)",
+      "icon": "photocraft.png"
+    },
+    {
+      "id": "vectorcraft",
+      "name": "VectorCraft",
+      "description": "Ilustración vectorial (alternativa a Illustrator)",
+      "icon": "vectorcraft.png"
+    },
+    {
+      "id": "filmcraft",
+      "name": "FilmCraft",
+      "description": "Edición de vídeo (alternativa a Premiere)",
+      "icon": "filmcraft.png"
+    },
+    {
+      "id": "lightcraft",
+      "name": "LightCraft",
+      "description": "Fototeca y revelado RAW (alternativa a Lightroom)",
+      "icon": "lightcraft.png"
+    },
+    {
+      "id": "pdfcraft",
+      "name": "PdfCraft",
+      "description": "Trabajo con PDF (alternativa a Acrobat)",
+      "icon": "pdfcraft.png"
+    },
+    {
+      "id": "effectcraft",
+      "name": "EffectCraft",
+      "description": "Motion graphics y VFX (alternativa a After Effects)",
+      "icon": "effectcraft.png"
+    },
+    {
+      "id": "anicraft",
+      "name": "AniCraft",
+      "description": "Animación vectorial 2D",
+      "icon": "anicraft.png"
+    },
+    {
+      "id": "designcraft",
+      "name": "DesignCraft",
+      "description": "Maquetación editorial (alternativa a InDesign)",
+      "icon": "designcraft.png"
+    },
+    {
+      "id": "figcraft",
+      "name": "FigCraft",
+      "description": "Diseño de interfaces y prototipos",
+      "icon": "figcraft.png"
+    },
+    {
+      "id": "texturecraft",
+      "name": "TextureCraft",
+      "description": "Pintura de texturas 3D",
+      "icon": "texturecraft.png"
+    },
+    {
+      "id": "materialcraft",
+      "name": "MaterialCraft",
+      "description": "Materiales procedurales por nodos",
+      "icon": "materialcraft.png"
+    },
+    {
+      "id": "soundcraft",
+      "name": "SoundCraft",
+      "description": "Estación de audio digital (DAW)",
+      "icon": "soundcraft.png"
+    },
+    {
+      "id": "wordcraft",
+      "name": "WordCraft",
+      "description": "Procesador de textos",
+      "icon": "wordcraft.png"
+    },
+    {
+      "id": "deckcraft",
+      "name": "DeckCraft",
+      "description": "Presentaciones",
+      "icon": "deckcraft.png"
+    },
+    {
+      "id": "cadcraft",
+      "name": "CADCraft",
+      "description": "Diseño y dibujo asistido por ordenador",
+      "icon": "cadcraft.png"
+    },
+    {
+      "id": "stencilcraft",
+      "name": "StencilCraft",
+      "description": "Preparación de plantillas y corte",
+      "icon": "stencilcraft.png"
+    },
+    {
+      "id": "gridcraft",
+      "name": "GridCraft",
+      "description": "Hojas de cálculo y análisis de datos",
+      "icon": "gridcraft.png"
+    },
+    {
+      "id": "craft-anything",
+      "name": "Craft Anything",
+      "description": "Explorar y crear software",
+      "icon": "craft-anything.png"
+    }
+  ]
+}

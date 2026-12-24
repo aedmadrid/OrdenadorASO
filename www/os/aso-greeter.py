@@ -348,6 +348,10 @@ def handle_ui_request(req: dict[str, Any]) -> dict[str, Any]:
             return {"ok": False, "error": "Dispositivo vacío"}
         return control_request({"action": "bt_pair", "mac": mac}, timeout=45)
 
+    # Apagado oculto del greeter: detener el roaming y apagar.
+    if cmd == "poweroff":
+        return control_request({"action": "poweroff"}, timeout=5)
+
     if cmd == "root_auth":
         password = str(req.get("password", ""))
         res = control_request({"action": "root_auth", "password": password}, timeout=10)
