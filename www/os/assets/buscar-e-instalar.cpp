@@ -12,6 +12,8 @@
 
 #include <SDL.h>
 
+#include <fontconfig/fontconfig.h>
+
 #include <core/SkCanvas.h>
 #include <core/SkColor.h>
 #include <core/SkData.h>
@@ -241,6 +243,8 @@ static std::map<std::string, std::string> g_icon_path_cache;
 static std::vector<Hit> g_hits;
 static int g_grid_cols = 7;
 static int g_grid_total_rows = 1;
+static std::string g_bg_path;
+static sk_sp<SkImage> g_bg_image;
 
 static void mark_dirty() { g_dirty.store(true); }
 
@@ -1765,6 +1769,11 @@ static void release_ui_resources() {
     g_pixels.clear();
     g_pixels.shrink_to_fit();
     g_icon_cache.clear();
+    g_bg_image.reset();
+    if (!g_bg_path.empty()) {
+        unlink(g_bg_path.c_str());
+        g_bg_path.clear();
+    }
     g_hits.clear();
     g_ui.results.clear();
     g_ui.results.shrink_to_fit();
@@ -1779,6 +1788,29 @@ static void launcher_hide() {
     g_ui.visible = false;
     release_ui_resources();
     if (!g_daemon_mode) g_quit.store(true);
+}
+
+static void capture_desktop_background() {
+    g_bg_image.reset();
+    g_bg_path = "/tmp/aso-buscar-bg-" + std::to_string(getuid()) + ".png";
+    unlink(g_bg_path.c_str());
+    // Silenciar las notificaciones mientras se toma la captura para que no
+    // aparezca el aviso «Captura de pantalla» encima del spotlight.
+    std::string dnd = "gdbus call --session --dest org.cutefish.Notification --object-path /Notification "
+                      "--method ";
+    std::string prop = run_capture(dnd + "org.freedesktop.DBus.Properties.Get org.cutefish.Notification "
+                                         "doNotDisturb 2>/dev/null");
+    bool was_dnd = prop.find("true") != std::string::npos;
+    std::system((dnd + "org.cutefish.Notification.setDoNotDisturb true >/dev/null 2>&1").c_str());
+    usleep(60000);
+    std::string cmd = "cutefish-screenshot " + shell_quote(g_bg_path) + " >/dev/null 2>&1";
+    int rc = std::system(cmd.c_str());
+    if (!was_dnd) {
+        std::system((dnd + "org.cutefish.Notification.setDoNotDisturb false >/dev/null 2>&1").c_str());
+    }
+    if (rc != 0) return;
+    sk_sp<SkData> data = SkData::MakeFromFileName(g_bg_path.c_str());
+    if (data) g_bg_image = SkImages::DeferredFromEncodedData(data);
 }
 
 static bool ensure_sdl() {
@@ -1801,6 +1833,7 @@ static bool ensure_sdl() {
 static void launcher_show() {
     if (g_ui.visible) return;
     if (!ensure_sdl()) return;
+    capture_desktop_background();
     g_win = SDL_CreateWindow("Buscar e Instalar", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 1280, 800,
                              SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_BORDERLESS);
     if (!g_win) {
@@ -2099,6 +2132,8 @@ static void click_at(float lx, float ly) {
             return;
         }
     }
+    // Clic fuera de las tarjetas flotantes: cerrar (como Spotlight).
+    launcher_hide();
 }
 
 static void right_click_at(float lx, float ly) {
@@ -2122,38 +2157,48 @@ static void add_hit(float x, float y, float w, float h, const std::string &actio
 }
 
 static void draw_ui(SkCanvas *c, float W, float H) {
-    // Fondo.
-    SkPaint bg;
-    bg.setColor(COL_FONDO);
-    c->drawRect(SkRect::MakeXYWH(0, 0, W, H), bg);
+    // Fondo: captura del escritorio con velo claro translúcido (efecto
+    // Spotlight/Launchpad flotante sobre el escritorio).
+    if (g_bg_image) {
+        SkPaint bp;
+        bp.setAntiAlias(true);
+        c->drawImageRect(g_bg_image.get(), SkRect::MakeXYWH(0, 0, W, H),
+                         SkSamplingOptions(SkFilterMode::kLinear), &bp);
+        SkPaint frost;
+        frost.setColor(SkColorSetARGB(132, 226, 230, 238));
+        c->drawRect(SkRect::MakeXYWH(0, 0, W, H), frost);
+    } else {
+        SkPaint bg;
+        bg.setColor(COL_FONDO);
+        c->drawRect(SkRect::MakeXYWH(0, 0, W, H), bg);
+    }
 
-    draw_text(c, "Buscar e Instalar", W / 2.0f, 42.0f, 26.0f, COL_TEXTO, 1, W - 80.0f, true);
-
-    const float panel_w = std::min(1120.0f, W - 60.0f);
-    const float px = (W - panel_w) / 2.0f;
-    const float search_y = 62.0f;
+    const float search_w = std::min(660.0f, W - 120.0f);
+    const float search_x = (W - search_w) / 2.0f;
+    const float search_y = 44.0f;
     const float search_h = 62.0f;
 
-    // Caja de búsqueda.
-    fill_round(c, px, search_y + 6.0f, panel_w, search_h, 18.0f, SkColorSetARGB(80, 0, 0, 0));
-    fill_round(c, px, search_y, panel_w, search_h, 18.0f, COL_CAJA);
-    stroke_round(c, px, search_y, panel_w, search_h, 18.0f, COL_VERDE_OSC, 1.5f);
+    // Píldora de búsqueda flotante.
+    fill_round(c, search_x, search_y + 8.0f, search_w, search_h, search_h / 2.0f, SkColorSetARGB(70, 0, 0, 0));
+    fill_round(c, search_x, search_y, search_w, search_h, search_h / 2.0f, SkColorSetARGB(236, 38, 40, 46));
+    stroke_round(c, search_x, search_y, search_w, search_h, search_h / 2.0f, SkColorSetARGB(60, 255, 255, 255), 1.4f);
+    add_hit(search_x, search_y, search_w, search_h, "noop");
 
     SkPaint ip;
     ip.setAntiAlias(true);
-    ip.setColor(COL_TEXTO2);
+    ip.setColor(SkColorSetARGB(175, 235, 238, 244));
     ip.setStyle(SkPaint::kStroke_Style);
     ip.setStrokeWidth(2.4f);
-    c->drawCircle(px + 34.0f, search_y + 28.0f, 8.0f, ip);
-    c->drawLine(px + 40.0f, search_y + 34.0f, px + 46.0f, search_y + 40.0f, ip);
+    c->drawCircle(search_x + 38.0f, search_y + 29.0f, 8.0f, ip);
+    c->drawLine(search_x + 44.0f, search_y + 35.0f, search_x + 50.0f, search_y + 41.0f, ip);
 
     if (g_ui.query.empty()) {
-        draw_text(c, "Buscar archivos, apps, AppImage, web, Flatpak o preguntar a Duck.ai…",
-                  px + 62.0f, search_y + 38.0f, 19.0f, COL_TEXTO3, 0, panel_w - 90.0f);
+        draw_text(c, "Buscar e Instalar", search_x + 68.0f, search_y + 39.0f, 20.0f,
+                  SkColorSetARGB(185, 235, 238, 244), 0, search_w - 100.0f);
     } else {
-        draw_text(c, g_ui.query, px + 62.0f, search_y + 38.0f, 22.0f, COL_TEXTO, 0, panel_w - 90.0f);
+        draw_text(c, g_ui.query, search_x + 68.0f, search_y + 39.0f, 22.0f, COL_BLANCO, 0, search_w - 100.0f);
         float qw = measure_text(g_ui.query, 22.0f, false);
-        float caret_x = std::min(px + panel_w - 22.0f, px + 64.0f + qw + 2.0f);
+        float caret_x = std::min(search_x + search_w - 28.0f, search_x + 70.0f + qw + 2.0f);
         auto now = std::chrono::steady_clock::now().time_since_epoch();
         bool blink = (std::chrono::duration_cast<std::chrono::milliseconds>(now).count() / 500) % 2 == 0;
         if (blink) {
@@ -2163,23 +2208,26 @@ static void draw_ui(SkCanvas *c, float W, float H) {
         }
     }
 
-    const float panel_y = search_y + search_h + 16.0f;
-    const float footer_h = 38.0f;
-    // Dejar libre la franja inferior del dock de Cutefish.
-    const float panel_bottom_limit = H - 100.0f;
-    float panel_h = std::max(180.0f, panel_bottom_limit - panel_y);
+    const float panel_w = std::min(1080.0f, W - 110.0f);
+    const float px = (W - panel_w) / 2.0f;
+    const float panel_y = search_y + search_h + 18.0f;
+    const float footer_h = 36.0f;
+    // Tarjeta flotante: deja ver el escritorio y el dock alrededor.
+    const float panel_bottom_limit = H - 130.0f;
+    float panel_h = std::max(220.0f, panel_bottom_limit - panel_y);
 
-    fill_round(c, px, panel_y + 6.0f, panel_w, panel_h, 18.0f, SkColorSetARGB(80, 0, 0, 0));
-    fill_round(c, px, panel_y, panel_w, panel_h, 18.0f, COL_PANEL);
-    stroke_round(c, px, panel_y, panel_w, panel_h, 18.0f, COL_PANEL_BORDE, 1.0f);
+    fill_round(c, px, panel_y + 10.0f, panel_w, panel_h, 28.0f, SkColorSetARGB(85, 0, 0, 0));
+    fill_round(c, px, panel_y, panel_w, panel_h, 28.0f, SkColorSetARGB(224, 72, 75, 84));
+    stroke_round(c, px, panel_y, panel_w, panel_h, 28.0f, SkColorSetARGB(48, 255, 255, 255), 1.3f);
+    add_hit(px, panel_y, panel_w, panel_h, "noop");
 
     const int cols = std::clamp(static_cast<int>(panel_w / 150.0f), 4, 8);
     g_grid_cols = cols;
     auto rows = build_grid_rows(cols);
     g_grid_total_rows = static_cast<int>(rows.size());
 
-    const float rows_y0 = panel_y + 12.0f;
-    const float rows_bottom = panel_y + panel_h - footer_h - 6.0f;
+    const float rows_y0 = panel_y + 16.0f;
+    const float rows_bottom = panel_y + panel_h - footer_h - 4.0f;
     const float avail = std::max(40.0f, rows_bottom - rows_y0);
     const float cell_h = 114.0f;
     const float div_h = 26.0f;
@@ -2230,8 +2278,8 @@ static void draw_ui(SkCanvas *c, float W, float H) {
     }
 
     const int first = rows.empty() ? 0 : std::max(0, std::min(g_ui.scroll, static_cast<int>(rows.size()) - 1));
-    const float cell_w = (panel_w - 24.0f) / static_cast<float>(cols);
-    const float x0 = px + 12.0f;
+    const float cell_w = (panel_w - 32.0f) / static_cast<float>(cols);
+    const float x0 = px + 16.0f;
     float y = rows_y0;
     int last_drawn = first - 1;
     for (int r = first; r < static_cast<int>(rows.size()); ++r) {
@@ -2241,8 +2289,8 @@ static void draw_ui(SkCanvas *c, float W, float H) {
         last_drawn = r;
         if (row.divider) {
             SkPaint lp;
-            lp.setColor(SkColorSetRGB(0x2b, 0x33, 0x44));
-            c->drawRect(SkRect::MakeXYWH(px + 28.0f, y + rh / 2.0f, panel_w - 56.0f, 1.0f), lp);
+            lp.setColor(SkColorSetARGB(46, 255, 255, 255));
+            c->drawRect(SkRect::MakeXYWH(px + 32.0f, y + rh / 2.0f, panel_w - 64.0f, 1.0f), lp);
             y += rh;
             continue;
         }
@@ -2255,11 +2303,11 @@ static void draw_ui(SkCanvas *c, float W, float H) {
             bool selected = idx == g_ui.selected;
             bool hover = g_ui.hover_action == act;
             if (selected || hover) {
-                fill_round(c, cell_x + 4.0f, y + 2.0f, cell_w - 8.0f, rh - 6.0f, 14.0f,
-                           selected ? COL_SEL : SkColorSetRGB(0x17, 0x1e, 0x2b));
+                fill_round(c, cell_x + 4.0f, y + 2.0f, cell_w - 8.0f, rh - 6.0f, 16.0f,
+                           selected ? SkColorSetARGB(58, 255, 255, 255) : SkColorSetARGB(28, 255, 255, 255));
                 if (selected) {
-                    stroke_round(c, cell_x + 4.0f, y + 2.0f, cell_w - 8.0f, rh - 6.0f, 14.0f,
-                                 COL_VERDE_OSC, 1.2f);
+                    stroke_round(c, cell_x + 4.0f, y + 2.0f, cell_w - 8.0f, rh - 6.0f, 16.0f,
+                                 SkColorSetARGB(190, 0x36, 0xe4, 0x52), 1.5f);
                 }
             }
             const float icon_s = 68.0f;
@@ -2308,22 +2356,22 @@ static void draw_ui(SkCanvas *c, float W, float H) {
         float track_x = px + panel_w - 9.0f;
         float track_y = rows_y0 + 4.0f;
         float track_h = std::max(24.0f, rows_bottom - rows_y0 - 8.0f);
-        fill_round(c, track_x, track_y, 3.0f, track_h, 1.5f, SkColorSetRGB(0x2b, 0x33, 0x44));
+        fill_round(c, track_x, track_y, 3.0f, track_h, 1.5f, SkColorSetARGB(48, 255, 255, 255));
         float frac_vis = static_cast<float>(last_drawn - first + 1) / static_cast<float>(std::max(1, static_cast<int>(rows.size())));
         float thumb_h = std::max(26.0f, track_h * std::min(1.0f, frac_vis));
         float frac_top = static_cast<float>(first) / static_cast<float>(std::max(1, static_cast<int>(rows.size())));
         float thumb_y = track_y + frac_top * std::max(1.0f, track_h - thumb_h);
-        fill_round(c, track_x, std::min(thumb_y, track_y + track_h - thumb_h), 3.0f, thumb_h, 1.5f, COL_TEXTO2);
+        fill_round(c, track_x, std::min(thumb_y, track_y + track_h - thumb_h), 3.0f, thumb_h, 1.5f, SkColorSetARGB(140, 255, 255, 255));
     }
 
     // Pie de panel.
-    float fy = panel_y + panel_h - 16.0f;
+    float fy = panel_y + panel_h - 14.0f;
     if (!g_ui.status.empty()) {
-        draw_text(c, g_ui.status, px + 24.0f, fy, 12.5f, g_ui.status_error ? COL_ROJO : COL_VERDE, 0,
+        draw_text(c, g_ui.status, px + panel_w / 2.0f, fy, 12.5f, g_ui.status_error ? COL_ROJO : COL_VERDE, 1,
                   panel_w - 48.0f);
     } else {
-        draw_text(c, "←↑↓→ navegar · Enter abrir/instalar · clic derecho opciones · Esc cerrar", px + 24.0f, fy,
-                  12.0f, COL_TEXTO3, 0, panel_w - 48.0f);
+        draw_text(c, "Flechas navegar · Enter abrir/instalar · clic derecho opciones · Esc cerrar",
+                  px + panel_w / 2.0f, fy, 11.5f, SkColorSetARGB(125, 255, 255, 255), 1, panel_w - 48.0f);
     }
 
     // Menú contextual.
@@ -2338,15 +2386,15 @@ static void draw_ui(SkCanvas *c, float W, float H) {
         if (my + mh > H - 12.0f) my = H - 12.0f - mh;
         mx = std::max(12.0f, mx);
         my = std::max(12.0f, my);
-        fill_round(c, mx + 4.0f, my + 5.0f, mw, mh, 12.0f, SkColorSetARGB(90, 0, 0, 0));
-        fill_round(c, mx, my, mw, mh, 12.0f, SkColorSetRGB(0x1a, 0x20, 0x2d));
-        stroke_round(c, mx, my, mw, mh, 12.0f, SkColorSetRGB(0x37, 0x41, 0x55), 1.0f);
+        fill_round(c, mx + 4.0f, my + 6.0f, mw, mh, 14.0f, SkColorSetARGB(90, 0, 0, 0));
+        fill_round(c, mx, my, mw, mh, 14.0f, SkColorSetARGB(242, 42, 45, 52));
+        stroke_round(c, mx, my, mw, mh, 14.0f, SkColorSetARGB(55, 255, 255, 255), 1.0f);
         float cy = my + 8.0f;
         for (size_t i = 0; i < g_ui.ctx_items.size(); ++i) {
             const auto &it = g_ui.ctx_items[i];
             if (it.separator) {
                 SkPaint lp;
-                lp.setColor(SkColorSetRGB(0x2d, 0x36, 0x47));
+                lp.setColor(SkColorSetARGB(38, 255, 255, 255));
                 c->drawRect(SkRect::MakeXYWH(mx + 12.0f, cy + 4.0f, mw - 24.0f, 1.0f), lp);
                 cy += 9.0f;
                 continue;
@@ -2354,7 +2402,7 @@ static void draw_ui(SkCanvas *c, float W, float H) {
             std::string act = "ctx:" + std::to_string(i);
             bool hover = g_ui.hover_action == act;
             bool sel = static_cast<int>(i) == g_ui.ctx_sel || hover;
-            if (sel) fill_round(c, mx + 6.0f, cy + 1.0f, mw - 12.0f, 32.0f, 8.0f, COL_SEL);
+            if (sel) fill_round(c, mx + 6.0f, cy + 1.0f, mw - 12.0f, 32.0f, 8.0f, SkColorSetARGB(55, 255, 255, 255));
             draw_text(c, it.label, mx + 18.0f, cy + 22.0f, 14.5f, it.action.empty() ? COL_TEXTO3 : COL_TEXTO, 0,
                       mw - 36.0f);
             if (!it.action.empty()) add_hit(mx + 6.0f, cy + 1.0f, mw - 12.0f, 32.0f, act);
@@ -2481,9 +2529,54 @@ static int run_daemon() {
     return 0;
 }
 
+static std::string system_font_family() {
+    std::ifstream in(g_home / ".config/cutefish/services.conf");
+    if (!in) return "sans-serif";
+    std::string section, line;
+    while (std::getline(in, line)) {
+        line = trim_str(line);
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        if (line.front() == '[' && line.back() == ']') {
+            section = line.substr(1, line.size() - 2);
+            continue;
+        }
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        if (section == "Appearance" && trim_str(line.substr(0, eq)) == "Font") {
+            std::string fam = trim_str(line.substr(eq + 1));
+            if (!fam.empty()) return fam;
+        }
+    }
+    return "sans-serif";
+}
+
+static std::string fc_match_font_file(const std::string &family, bool bold) {
+    if (family.empty()) return "";
+    FcInit();
+    std::string pattern_str = family;
+    if (bold) pattern_str += ":bold";
+    FcPattern *pat = FcNameParse(reinterpret_cast<const FcChar8 *>(pattern_str.c_str()));
+    if (!pat) return "";
+    FcConfigSubstitute(nullptr, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+    FcResult result = FcResultNoMatch;
+    FcPattern *match = FcFontMatch(nullptr, pat, &result);
+    std::string path;
+    if (match) {
+        FcChar8 *file = nullptr;
+        if (FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch && file) {
+            path = reinterpret_cast<const char *>(file);
+        }
+        FcPatternDestroy(match);
+    }
+    FcPatternDestroy(pat);
+    return path;
+}
+
 static void load_fonts() {
-    auto load_typeface = [](const char *path) -> sk_sp<SkTypeface> {
-        sk_sp<SkData> data = SkData::MakeFromFileName(path);
+    auto load_typeface_path = [](const std::string &path) -> sk_sp<SkTypeface> {
+        if (path.empty()) return SkTypeface::MakeEmpty();
+        sk_sp<SkData> data = SkData::MakeFromFileName(path.c_str());
         if (!data) return SkTypeface::MakeEmpty();
         sk_sp<SkData> arr[1] = {data};
         sk_sp<SkFontMgr> mgr = SkFontMgr_New_Custom_Data(SkSpan<sk_sp<SkData>>(arr, 1));
@@ -2493,8 +2586,17 @@ static void load_fonts() {
         }
         return SkTypeface::MakeEmpty();
     };
-    g_face_main = load_typeface(ASO_FONT_MAIN);
-    g_face_title = load_typeface(ASO_FONT_TITLE);
+    // Tipografías del sistema (fontconfig), respetando la fuente elegida en
+    // Ajustes de Cutefish (~/.config/cutefish/services.conf [Appearance] Font).
+    std::string family = system_font_family();
+    std::string main_path = fc_match_font_file(family, false);
+    if (main_path.empty() || !fs::exists(main_path)) main_path = fc_match_font_file("sans-serif", false);
+    std::string bold_path = fc_match_font_file(family, true);
+    if (bold_path.empty() || !fs::exists(bold_path)) bold_path = fc_match_font_file("sans-serif", true);
+    if (main_path.empty() || !fs::exists(main_path)) main_path = ASO_FONT_MAIN;
+    if (bold_path.empty() || !fs::exists(bold_path)) bold_path = ASO_FONT_TITLE;
+    g_face_main = load_typeface_path(main_path);
+    g_face_title = load_typeface_path(bold_path);
     if (!g_face_title) g_face_title = g_face_main;
 }
 

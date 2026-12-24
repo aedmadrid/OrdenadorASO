@@ -45,17 +45,18 @@ let
       pkgs.SDL2
       pkgs.SDL2.dev
       pkgs.nlohmann_json
+      pkgs.fontconfig
     ];
-    env.PKG_CONFIG_PATH = "${pkgs.SDL2.dev}/lib/pkgconfig:${pkgs.skia}/lib/pkgconfig";
+    env.PKG_CONFIG_PATH = "${pkgs.SDL2.dev}/lib/pkgconfig:${pkgs.skia}/lib/pkgconfig:${pkgs.fontconfig.dev}/lib/pkgconfig:${pkgs.fontconfig}/lib/pkgconfig";
     buildPhase = ''
       runHook preBuild
       mkdir -p build
       c++ -std=c++20 -O2 -pthread -Wall -Wextra -Wno-unused-parameter \
-        -DASO_FONT_MAIN='"${./assets/fonts/SchibstedGrotesk-Variable.ttf}"' \
-        -DASO_FONT_TITLE='"${./assets/fonts/StickNoBills-Variable.ttf}"' \
+        -DASO_FONT_MAIN='"${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf"' \
+        -DASO_FONT_TITLE='"${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans-Bold.ttf"' \
         -I${pkgs.nlohmann_json}/include \
         "$src" -o build/buscar-e-instalar \
-        $(pkg-config --cflags --libs sdl2 skia)
+        $(pkg-config --cflags --libs sdl2 skia fontconfig)
       runHook postBuild
     '';
     installPhase = ''
