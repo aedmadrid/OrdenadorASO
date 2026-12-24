@@ -239,6 +239,8 @@ static std::chrono::steady_clock::time_point g_files_scanned_at{};
 static std::map<std::string, sk_sp<SkImage>> g_icon_cache;
 static std::map<std::string, std::string> g_icon_path_cache;
 static std::vector<Hit> g_hits;
+static int g_grid_cols = 7;
+static int g_grid_total_rows = 1;
 
 static void mark_dirty() { g_dirty.store(true); }
 
@@ -1843,16 +1845,114 @@ static void set_query(const std::string &q) {
     refresh_results();
 }
 
-static void move_selection(int dir) {
-    if (g_ui.results.empty()) return;
-    int n = static_cast<int>(g_ui.results.size());
-    if (g_ui.selected < 0) g_ui.selected = 0;
-    int cur = g_ui.selected;
-    for (int step = 0; step < n; ++step) {
-        cur = (cur + dir + n) % n;
-        if (g_ui.results[static_cast<size_t>(cur)].type != RES_DIVIDER) break;
+struct GridRow {
+    bool divider = false;
+    int divider_index = -1;
+    std::vector<int> items;
+};
+
+static std::vector<GridRow> build_grid_rows(int cols) {
+    cols = std::max(1, cols);
+    std::vector<GridRow> rows;
+    std::vector<int> cur;
+    for (int i = 0; i < static_cast<int>(g_ui.results.size()); ++i) {
+        if (g_ui.results[static_cast<size_t>(i)].type == RES_DIVIDER) {
+            if (!cur.empty()) {
+                GridRow row;
+                row.items = std::move(cur);
+                cur.clear();
+                rows.push_back(std::move(row));
+            }
+            GridRow div;
+            div.divider = true;
+            div.divider_index = i;
+            rows.push_back(std::move(div));
+        } else {
+            cur.push_back(i);
+            if (static_cast<int>(cur.size()) >= cols) {
+                GridRow row;
+                row.items = std::move(cur);
+                cur.clear();
+                rows.push_back(std::move(row));
+            }
+        }
     }
-    g_ui.selected = cur;
+    if (!cur.empty()) {
+        GridRow row;
+        row.items = std::move(cur);
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+static void grid_move(int dx, int dy) {
+    if (g_ui.results.empty()) return;
+    auto rows = build_grid_rows(g_grid_cols);
+    if (rows.empty()) return;
+    int sel = g_ui.selected;
+    if (sel < 0 || sel >= static_cast<int>(g_ui.results.size()) ||
+        g_ui.results[static_cast<size_t>(sel)].type == RES_DIVIDER) {
+        sel = -1;
+        for (const auto &row : rows) {
+            if (!row.divider && !row.items.empty()) { sel = row.items.front(); break; }
+        }
+        if (sel < 0) return;
+        g_ui.selected = sel;
+    }
+    int cur_row = -1, cur_col = 0;
+    for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+        if (rows[r].divider) continue;
+        for (int c = 0; c < static_cast<int>(rows[r].items.size()); ++c) {
+            if (rows[r].items[c] == sel) { cur_row = r; cur_col = c; break; }
+        }
+        if (cur_row >= 0) break;
+    }
+    if (cur_row < 0) return;
+
+    auto next_non_divider = [&](int from, int dir) -> int {
+        int r = from + dir;
+        while (r >= 0 && r < static_cast<int>(rows.size())) {
+            if (!rows[r].divider && !rows[r].items.empty()) return r;
+            r += dir;
+        }
+        return -1;
+    };
+
+    if (dx != 0) {
+        int nc = cur_col + dx;
+        if (nc >= 0 && nc < static_cast<int>(rows[cur_row].items.size())) {
+            g_ui.selected = rows[cur_row].items[static_cast<size_t>(nc)];
+        } else {
+            int nr = next_non_divider(cur_row, dx > 0 ? 1 : -1);
+            if (nr >= 0) {
+                g_ui.selected = dx > 0 ? rows[nr].items.front() : rows[nr].items.back();
+            } else if (dx > 0) {
+                // Al final: envolver al principio.
+                int first = next_non_divider(-1, 1);
+                if (first >= 0) g_ui.selected = rows[first].items.front();
+            } else {
+                int last = next_non_divider(static_cast<int>(rows.size()), -1);
+                if (last >= 0) g_ui.selected = rows[last].items.back();
+            }
+        }
+    } else if (dy != 0) {
+        int step = dy > 0 ? 1 : -1;
+        int remaining = std::abs(dy);
+        int r = cur_row;
+        int target = cur_row;
+        while (remaining > 0) {
+            int nr = next_non_divider(r, step);
+            if (nr < 0) break;
+            r = nr;
+            target = nr;
+            --remaining;
+        }
+        if (remaining == 0 && target != cur_row) {
+            const auto &items = rows[target].items;
+            int col = std::min(cur_col, static_cast<int>(items.size()) - 1);
+            g_ui.selected = items[static_cast<size_t>(col)];
+        }
+    }
     mark_dirty();
 }
 
@@ -1905,10 +2005,12 @@ static void handle_key(SDL_Keycode sym, bool ctrl, bool alt, bool meta) {
         if (!(ctrl || alt || meta)) run_selected();
         return;
     }
-    if (sym == SDLK_UP) { move_selection(-1); return; }
-    if (sym == SDLK_DOWN || sym == SDLK_TAB) { move_selection(1); return; }
-    if (sym == SDLK_PAGEUP) { for (int i = 0; i < 5; ++i) move_selection(-1); return; }
-    if (sym == SDLK_PAGEDOWN) { for (int i = 0; i < 5; ++i) move_selection(1); return; }
+    if (sym == SDLK_LEFT) { grid_move(-1, 0); return; }
+    if (sym == SDLK_RIGHT) { grid_move(1, 0); return; }
+    if (sym == SDLK_UP) { grid_move(0, -1); return; }
+    if (sym == SDLK_DOWN || sym == SDLK_TAB) { grid_move(0, 1); return; }
+    if (sym == SDLK_PAGEUP) { grid_move(0, -3); return; }
+    if (sym == SDLK_PAGEDOWN) { grid_move(0, 3); return; }
     if (sym == SDLK_BACKSPACE) {
         std::string q = g_ui.query;
         remove_last_utf8(q);
@@ -2019,7 +2121,28 @@ static void add_hit(float x, float y, float w, float h, const std::string &actio
     g_hits.push_back(Hit{x, y, w, h, action});
 }
 
-static float row_height(const Result &r) { return r.type == RES_DIVIDER ? 22.0f : 60.0f; }
+static std::string grid_type_label(const Result &r) {
+    switch (r.type) {
+        case RES_APP:
+            if (r.subtitle.find("Flatpak") != std::string::npos) return "Flatpak";
+            if (r.subtitle.find("AppImage") != std::string::npos) return "AppImage";
+            return "Aplicación";
+        case RES_WEB:
+            return "Web";
+        case RES_AI:
+            return "IA";
+        case RES_APPIMAGE:
+            return "AppImage · Instalar";
+        case RES_FLATPAK:
+            return "Flatpak · Instalar";
+        case RES_ARTCRAFT:
+            return "ArtCraft";
+        case RES_FILE:
+            return "Archivo";
+        default:
+            return "";
+    }
+}
 
 static void draw_ui(SkCanvas *c, float W, float H) {
     // Fondo.
@@ -2029,12 +2152,12 @@ static void draw_ui(SkCanvas *c, float W, float H) {
 
     draw_text(c, "Buscar e Instalar", W / 2.0f, 42.0f, 26.0f, COL_TEXTO, 1, W - 80.0f, true);
 
-    const float panel_w = std::min(900.0f, W - 80.0f);
+    const float panel_w = std::min(1120.0f, W - 60.0f);
     const float px = (W - panel_w) / 2.0f;
-    const float search_y = 64.0f;
-    const float search_h = 64.0f;
+    const float search_y = 62.0f;
+    const float search_h = 62.0f;
 
-    // Sombra y caja de búsqueda.
+    // Caja de búsqueda.
     fill_round(c, px, search_y + 6.0f, panel_w, search_h, 18.0f, SkColorSetARGB(80, 0, 0, 0));
     fill_round(c, px, search_y, panel_w, search_h, 18.0f, COL_CAJA);
     stroke_round(c, px, search_y, panel_w, search_h, 18.0f, COL_VERDE_OSC, 1.5f);
@@ -2044,14 +2167,14 @@ static void draw_ui(SkCanvas *c, float W, float H) {
     ip.setColor(COL_TEXTO2);
     ip.setStyle(SkPaint::kStroke_Style);
     ip.setStrokeWidth(2.4f);
-    c->drawCircle(px + 34.0f, search_y + 29.0f, 8.0f, ip);
-    c->drawLine(px + 40.0f, search_y + 35.0f, px + 46.0f, search_y + 41.0f, ip);
+    c->drawCircle(px + 34.0f, search_y + 28.0f, 8.0f, ip);
+    c->drawLine(px + 40.0f, search_y + 34.0f, px + 46.0f, search_y + 40.0f, ip);
 
     if (g_ui.query.empty()) {
         draw_text(c, "Buscar archivos, apps, AppImage, web, Flatpak o preguntar a Duck.ai…",
-                  px + 62.0f, search_y + 39.0f, 19.0f, COL_TEXTO3, 0, panel_w - 90.0f);
+                  px + 62.0f, search_y + 38.0f, 19.0f, COL_TEXTO3, 0, panel_w - 90.0f);
     } else {
-        draw_text(c, g_ui.query, px + 62.0f, search_y + 39.0f, 22.0f, COL_TEXTO, 0, panel_w - 90.0f);
+        draw_text(c, g_ui.query, px + 62.0f, search_y + 38.0f, 22.0f, COL_TEXTO, 0, panel_w - 90.0f);
         float qw = measure_text(g_ui.query, 22.0f, false);
         float caret_x = std::min(px + panel_w - 22.0f, px + 64.0f + qw + 2.0f);
         auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -2059,7 +2182,7 @@ static void draw_ui(SkCanvas *c, float W, float H) {
         if (blink) {
             SkPaint cp;
             cp.setColor(COL_VERDE);
-            c->drawRect(SkRect::MakeXYWH(caret_x, search_y + 16.0f, 2.0f, 32.0f), cp);
+            c->drawRect(SkRect::MakeXYWH(caret_x, search_y + 16.0f, 2.0f, 30.0f), cp);
         }
     }
 
@@ -2067,139 +2190,160 @@ static void draw_ui(SkCanvas *c, float W, float H) {
     const float footer_h = 38.0f;
     // Dejar libre la franja inferior del dock de Cutefish.
     const float panel_bottom_limit = H - 100.0f;
-    const float max_panel_h = std::max(120.0f, panel_bottom_limit - panel_y);
-    float total_content_h = 0.0f;
-    for (const auto &r : g_ui.results) total_content_h += row_height(r);
-    int n = static_cast<int>(g_ui.results.size());
-    float panel_h;
-    if (n == 0) {
-        panel_h = 66.0f + footer_h + 12.0f;
-    } else {
-        panel_h = std::min(max_panel_h, std::max(140.0f, total_content_h + footer_h + 22.0f));
-    }
-    panel_h = std::max(120.0f, panel_h);
-    if (panel_h > max_panel_h) panel_h = max_panel_h;
-    const float list_avail = std::max(40.0f, panel_h - footer_h - 18.0f);
+    float panel_h = std::max(180.0f, panel_bottom_limit - panel_y);
 
     fill_round(c, px, panel_y + 6.0f, panel_w, panel_h, 18.0f, SkColorSetARGB(80, 0, 0, 0));
     fill_round(c, px, panel_y, panel_w, panel_h, 18.0f, COL_PANEL);
     stroke_round(c, px, panel_y, panel_w, panel_h, 18.0f, COL_PANEL_BORDE, 1.0f);
 
-    // Ajustar scroll para que el seleccionado quede visible.
-    int first = std::max(0, std::min(g_ui.scroll, std::max(0, n - 1)));
-    if (g_ui.selected >= 0 && g_ui.selected < n) {
-        if (g_ui.selected < first) first = g_ui.selected;
-        float sum = 0.0f;
-        for (int i = first; i <= g_ui.selected; ++i) sum += row_height(g_ui.results[static_cast<size_t>(i)]);
-        while (sum > list_avail && first < g_ui.selected) {
-            sum -= row_height(g_ui.results[static_cast<size_t>(first)]);
-            ++first;
-            if (g_ui.results[static_cast<size_t>(first)].type == RES_DIVIDER && first < g_ui.selected) {
-                sum -= row_height(g_ui.results[static_cast<size_t>(first)]);
-                ++first;
+    const int cols = std::clamp(static_cast<int>(panel_w / 150.0f), 4, 8);
+    g_grid_cols = cols;
+    auto rows = build_grid_rows(cols);
+    g_grid_total_rows = static_cast<int>(rows.size());
+
+    const float rows_y0 = panel_y + 12.0f;
+    const float rows_bottom = panel_y + panel_h - footer_h - 6.0f;
+    const float avail = std::max(40.0f, rows_bottom - rows_y0);
+    const float cell_h = 120.0f;
+    const float div_h = 26.0f;
+    auto row_h = [&](const GridRow &row) { return row.divider ? div_h : cell_h; };
+
+    int selected_row = -1;
+    for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+        if (rows[r].divider) continue;
+        for (int idx : rows[r].items) {
+            if (idx == g_ui.selected) { selected_row = r; break; }
+        }
+        if (selected_row >= 0) break;
+    }
+    if (selected_row < 0 && !rows.empty()) {
+        for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+            if (!rows[r].divider && !rows[r].items.empty()) {
+                g_ui.selected = rows[r].items.front();
+                selected_row = r;
+                break;
             }
         }
     }
-    g_ui.scroll = first;
-
-    if (n == 0) {
-        const char *msg = g_ui.query.size() >= 2 && g_files_scanning.load() ? "Buscando archivos…" : "Sin resultados";
-        draw_text(c, msg, px + 28.0f, panel_y + 44.0f, 16.0f, COL_TEXTO2, 0, panel_w - 56.0f);
+    if (rows.empty()) {
+        g_ui.scroll = 0;
+    } else {
+        g_ui.scroll = std::max(0, std::min(g_ui.scroll, static_cast<int>(rows.size()) - 1));
+        if (selected_row >= 0) {
+            if (selected_row < g_ui.scroll) g_ui.scroll = selected_row;
+            while (g_ui.scroll < selected_row) {
+                float hsum = 0.0f;
+                for (int r = g_ui.scroll; r <= selected_row; ++r) hsum += row_h(rows[static_cast<size_t>(r)]);
+                if (hsum <= avail) break;
+                ++g_ui.scroll;
+            }
+        }
+        while (g_ui.scroll > 0) {
+            float hsum = 0.0f;
+            for (int r = g_ui.scroll; r < static_cast<int>(rows.size()); ++r)
+                hsum += row_h(rows[static_cast<size_t>(r)]);
+            if (hsum <= avail) --g_ui.scroll;
+            else break;
+        }
     }
 
-    const float rows_y0 = panel_y + 10.0f;
-    const float list_bottom = panel_y + panel_h - footer_h - 6.0f;
+    if (rows.empty()) {
+        const char *msg = g_ui.query.size() >= 2 && g_files_scanning.load() ? "Buscando archivos…" : "Sin resultados";
+        draw_text(c, msg, px + panel_w / 2.0f, panel_y + 60.0f, 16.0f, COL_TEXTO2, 1, panel_w - 56.0f);
+    }
+
+    const int first = rows.empty() ? 0 : std::max(0, std::min(g_ui.scroll, static_cast<int>(rows.size()) - 1));
+    const float cell_w = (panel_w - 24.0f) / static_cast<float>(cols);
+    const float x0 = px + 12.0f;
     float y = rows_y0;
     int last_drawn = first - 1;
-    for (int i = first; i < n; ++i) {
-        const Result &r = g_ui.results[static_cast<size_t>(i)];
-        float rh = row_height(r);
-        if (y + rh > list_bottom + 0.5f) break;
-        last_drawn = i;
-        if (r.type == RES_DIVIDER) {
+    for (int r = first; r < static_cast<int>(rows.size()); ++r) {
+        const GridRow &row = rows[static_cast<size_t>(r)];
+        float rh = row_h(row);
+        if (y + rh > rows_bottom + 0.5f) break;
+        last_drawn = r;
+        if (row.divider) {
             SkPaint lp;
             lp.setColor(SkColorSetRGB(0x2b, 0x33, 0x44));
-            c->drawRect(SkRect::MakeXYWH(px + 22.0f, y + rh / 2.0f, panel_w - 44.0f, 1.0f), lp);
+            c->drawRect(SkRect::MakeXYWH(px + 28.0f, y + rh / 2.0f, panel_w - 56.0f, 1.0f), lp);
             y += rh;
             continue;
         }
-        std::string act = "row:" + std::to_string(i);
-        bool selected = i == g_ui.selected;
-        bool hover = g_ui.hover_action == act;
-        float rx = px + 10.0f;
-        float rw = panel_w - 20.0f;
-        if (selected || hover) {
-            fill_round(c, rx, y + 1.0f, rw, rh - 4.0f, 12.0f, selected ? COL_SEL : SkColorSetRGB(0x17, 0x1e, 0x2b));
-            if (selected) fill_round(c, rx, y + 12.0f, 3.0f, rh - 28.0f, 1.5f, COL_VERDE);
-        }
-
-        const float icon_x = px + 24.0f;
-        const float icon_y = y + 8.0f;
-        const float icon_s = 42.0f;
-
-        InstallState ist;
-        bool installing = install_state_for(r.key, ist);
-        if (installing) {
-            draw_pie_progress(c, icon_x + icon_s / 2.0f, icon_y + icon_s / 2.0f, 20.0f, ist.progress);
-        } else if (!r.icon_path.empty()) {
-            draw_icon_image(c, r.icon_path, icon_x, icon_y, icon_s, 11.0f);
-        } else {
-            // Letra/icono de reserva.
-            SkColor ic = color_for_key(r.key);
-            fill_round(c, icon_x, icon_y, icon_s, icon_s, 11.0f, ic);
-            std::string letter = "?";
-            if (r.type == RES_FILE) letter = "F";
-            else if (r.type == RES_WEB) letter = "W";
-            else if (r.type == RES_AI) letter = "✦";
-            else if (r.type == RES_APPIMAGE) letter = "↓";
-            else if (r.type == RES_FLATPAK) letter = "P";
-            else if (r.type == RES_ARTCRAFT) letter = "C";
-            else if (!r.title.empty()) {
-                unsigned char ch = static_cast<unsigned char>(r.title[0]);
-                letter = std::string(1, static_cast<char>(std::toupper(ch)));
+        for (int ci = 0; ci < static_cast<int>(row.items.size()); ++ci) {
+            int idx = row.items[static_cast<size_t>(ci)];
+            if (idx < 0 || idx >= static_cast<int>(g_ui.results.size())) continue;
+            const Result &res = g_ui.results[static_cast<size_t>(idx)];
+            float cell_x = x0 + static_cast<float>(ci) * cell_w;
+            std::string act = "row:" + std::to_string(idx);
+            bool selected = idx == g_ui.selected;
+            bool hover = g_ui.hover_action == act;
+            if (selected || hover) {
+                fill_round(c, cell_x + 4.0f, y + 2.0f, cell_w - 8.0f, rh - 6.0f, 14.0f,
+                           selected ? COL_SEL : SkColorSetRGB(0x17, 0x1e, 0x2b));
+                if (selected) {
+                    stroke_round(c, cell_x + 4.0f, y + 2.0f, cell_w - 8.0f, rh - 6.0f, 14.0f,
+                                 COL_VERDE_OSC, 1.2f);
+                }
             }
-            draw_text(c, letter, icon_x + icon_s / 2.0f, icon_y + 28.0f, 19.0f, COL_BLANCO, 1, 0.0f, true);
-        }
+            const float icon_s = 68.0f;
+            const float icon_x = cell_x + (cell_w - icon_s) / 2.0f;
+            const float icon_y = y + 8.0f;
+            InstallState ist;
+            bool installing = install_state_for(res.key, ist);
+            if (installing) {
+                draw_pie_progress(c, icon_x + icon_s / 2.0f, icon_y + icon_s / 2.0f, 31.0f, ist.progress);
+            } else if (!res.icon_path.empty()) {
+                draw_icon_image(c, res.icon_path, icon_x, icon_y, icon_s, 16.0f);
+            } else {
+                SkColor ic = color_for_key(res.key);
+                fill_round(c, icon_x, icon_y, icon_s, icon_s, 16.0f, ic);
+                std::string letter = "?";
+                if (res.type == RES_FILE) letter = "F";
+                else if (res.type == RES_WEB) letter = "W";
+                else if (res.type == RES_AI) letter = "✦";
+                else if (res.type == RES_APPIMAGE) letter = "↓";
+                else if (res.type == RES_FLATPAK) letter = "P";
+                else if (res.type == RES_ARTCRAFT) letter = "C";
+                else if (!res.title.empty()) {
+                    unsigned char ch = static_cast<unsigned char>(res.title[0]);
+                    letter = std::string(1, static_cast<char>(std::toupper(ch)));
+                }
+                draw_text(c, letter, icon_x + icon_s / 2.0f, icon_y + 44.0f, 28.0f, COL_BLANCO, 1, 0.0f, true);
+            }
 
-        const float title_x = px + 80.0f;
-        float right_reserved = 88.0f;
-        bool show_cross = !r.installed && r.type != RES_WEB && r.type != RES_AI && r.type != RES_FILE &&
-                          r.type != RES_DIVIDER;
-        float title_max = panel_w - 80.0f - right_reserved - (show_cross ? 24.0f : 0.0f);
-        float tw = draw_text(c, r.title, title_x, y + 27.0f, 16.5f, COL_TEXTO, 0, title_max, true);
-        if (show_cross) draw_crossed_download(c, title_x + std::min(tw, title_max) + 7.0f, y + 13.0f, 16.0f);
+            bool show_cross = !res.installed && res.type != RES_WEB && res.type != RES_AI &&
+                              res.type != RES_FILE && res.type != RES_DIVIDER;
+            float title_max = cell_w - 22.0f - (show_cross ? 18.0f : 0.0f);
+            std::string shown_title = elide_text(res.title, 13.5f, true, title_max);
+            float tw = measure_text(shown_title, 13.5f, true);
+            float total_w = tw + (show_cross ? 18.0f : 0.0f);
+            float tx = cell_x + (cell_w - total_w) / 2.0f;
+            draw_text(c, shown_title, tx, y + 96.0f, 13.5f, COL_TEXTO, 0, 0.0f, true);
+            if (show_cross) draw_crossed_download(c, tx + tw + 4.0f, y + 83.0f, 14.0f);
 
-        std::string sub = r.subtitle;
-        std::string badge = r.badge;
-        SkColor badge_col = COL_TEXTO2;
-        if (installing) {
-            sub = (ist.phase.empty() ? "Instalando" : ist.phase) + "… " + std::to_string(ist.progress) + " %";
-            badge = std::to_string(ist.progress) + " %";
-            badge_col = COL_VERDE;
-        } else if (r.type == RES_FILE) {
-            badge_col = COL_TEXTO2;
-        } else if (r.type == RES_DIVIDER) {
-            badge.clear();
+            std::string sub = grid_type_label(res);
+            SkColor sub_col = COL_TEXTO3;
+            if (installing) {
+                sub = (ist.phase.empty() ? "Instalando" : ist.phase) + "… " + std::to_string(ist.progress) + " %";
+                sub_col = COL_VERDE;
+            }
+            draw_text(c, sub, cell_x + cell_w / 2.0f, y + 112.0f, 10.5f, sub_col, 1, cell_w - 16.0f);
+
+            add_hit(cell_x + 4.0f, y + 2.0f, cell_w - 8.0f, rh - 6.0f, act);
         }
-        draw_text(c, sub, title_x, y + 46.0f, 12.5f, COL_TEXTO2, 0, panel_w - 82.0f - right_reserved);
-        if (!badge.empty()) {
-            draw_text(c, badge, px + panel_w - 24.0f, y + 35.0f, 12.5f,
-                      r.installed ? COL_TEXTO2 : COL_VERDE, 2, 80.0f, !r.installed);
-        }
-        add_hit(rx, y, rw, rh - 4.0f, act);
         y += rh;
     }
 
-    // Barra de desplazamiento.
-    if (n > 0 && last_drawn < n - 1) {
-        float track_x = px + panel_w - 8.0f;
+    // Barra de desplazamiento vertical.
+    if (!rows.empty() && (first > 0 || last_drawn + 1 < static_cast<int>(rows.size()))) {
+        float track_x = px + panel_w - 9.0f;
         float track_y = rows_y0 + 4.0f;
-        float track_h = std::max(20.0f, list_bottom - rows_y0 - 8.0f);
+        float track_h = std::max(24.0f, rows_bottom - rows_y0 - 8.0f);
         fill_round(c, track_x, track_y, 3.0f, track_h, 1.5f, SkColorSetRGB(0x2b, 0x33, 0x44));
-        float frac_vis = static_cast<float>(last_drawn - first + 1) / static_cast<float>(std::max(1, n - first));
-        float thumb_h = std::max(24.0f, track_h * std::min(1.0f, frac_vis));
-        float thumb_y = track_y + (static_cast<float>(first) / static_cast<float>(std::max(1, n - last_drawn + first))) *
-                                        std::max(1.0f, track_h - thumb_h);
+        float frac_vis = static_cast<float>(last_drawn - first + 1) / static_cast<float>(std::max(1, static_cast<int>(rows.size())));
+        float thumb_h = std::max(26.0f, track_h * std::min(1.0f, frac_vis));
+        float frac_top = static_cast<float>(first) / static_cast<float>(std::max(1, static_cast<int>(rows.size())));
+        float thumb_y = track_y + frac_top * std::max(1.0f, track_h - thumb_h);
         fill_round(c, track_x, std::min(thumb_y, track_y + track_h - thumb_h), 3.0f, thumb_h, 1.5f, COL_TEXTO2);
     }
 
@@ -2209,7 +2353,7 @@ static void draw_ui(SkCanvas *c, float W, float H) {
         draw_text(c, g_ui.status, px + 24.0f, fy, 12.5f, g_ui.status_error ? COL_ROJO : COL_VERDE, 0,
                   panel_w - 48.0f);
     } else {
-        draw_text(c, "↑↓ navegar · Enter abrir/instalar · clic derecho opciones · Esc cerrar", px + 24.0f, fy,
+        draw_text(c, "←↑↓→ navegar · Enter abrir/instalar · clic derecho opciones · Esc cerrar", px + 24.0f, fy,
                   12.0f, COL_TEXTO3, 0, panel_w - 48.0f);
     }
 
@@ -2467,8 +2611,8 @@ static int run_ui(bool foreground) {
                 }
             } else if (ev.type == SDL_MOUSEWHEEL) {
                 if (g_ui.ctx_open) continue;
-                if (ev.wheel.y > 0) move_selection(-1);
-                else if (ev.wheel.y < 0) move_selection(1);
+                if (ev.wheel.y > 0) grid_move(0, -1);
+                else if (ev.wheel.y < 0) grid_move(0, 1);
             }
         }
         if (!g_ui.visible || !g_ren) break;
