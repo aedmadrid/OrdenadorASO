@@ -186,4 +186,8 @@ if ! nixos-rebuild switch --flake "$DEST#asolinux"; then
   restore_and_fail
 fi
 
+log "manteniendo como máximo 2 generaciones del sistema"
+nix-env --delete-generations +2 --profile /nix/var/nix/profiles/system >/dev/null 2>&1 || true
+nix-collect-garbage --delete-older-than 7d >/dev/null 2>&1 || true
+
 log "sistema actualizado correctamente (los cambios de kernel se aplican al reiniciar)"

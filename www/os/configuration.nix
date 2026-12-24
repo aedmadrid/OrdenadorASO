@@ -27,6 +27,7 @@ in
 
   # Cargador de arranque.
   boot.loader.systemd-boot.enable = true;
+  boot.loader.systemd-boot.configurationLimit = 2;
   boot.loader.efi.canTouchEfiVariables = true;
 
   # Cambia el hostname en cada PC (se muestra en ASO.app al confirmar el QR).
@@ -313,12 +314,20 @@ in
     };
   };
 
-  # Limpieza automática de generaciones antiguas para no llenar el disco.
+  # Limpieza automática manteniendo como máximo 2 generaciones del sistema
+  # (y de perfiles de usuario) para no llenar el disco.
   nix.gc = {
     automatic = true;
     dates = "daily";
     options = "--delete-older-than 7d";
   };
+  systemd.services.nix-gc.preStart = ''
+    ${config.nix.package.out}/bin/nix-env --delete-generations +2 --profile /nix/var/nix/profiles/system || true
+    for prof in /nix/var/nix/profiles/per-user/*/profile; do
+      [ -e "$prof" ] || continue
+      ${config.nix.package.out}/bin/nix-env --delete-generations +2 --profile "$prof" || true
+    done
+  '';
   nix.settings.auto-optimise-store = true;
 
   # Limpieza diaria de usuarios y datos caducados (30 días desde último login).
