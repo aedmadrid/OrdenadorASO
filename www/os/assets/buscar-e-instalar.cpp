@@ -1425,7 +1425,6 @@ static std::vector<Result> build_results() {
             ai.type = RES_AI;
             ai.key = "ai:duck";
             ai.title = "Preguntar a la IA";
-            ai.subtitle = "Abrir la IA con esta pregunta";
             ai.badge = "IA";
             ai.data = raw_query;
             ai.installed = true;
@@ -2363,12 +2362,13 @@ static void update_cutefish_glass(float Wl, float H, float canvas_scale) {
     if (g_search_surface && g_search_subsurface) {
         const float search_w = std::min(660.0f, Wl - 120.0f);
         const float search_x = (Wl - search_w) / 2.0f;
-        const float search_y = 44.0f;
-        const float search_h = 62.0f;
+        const float search_y = 42.0f;
+        const float search_h = 66.0f;
         const int sx = static_cast<int>(std::lround(search_x * factor));
         const int sy = static_cast<int>(std::lround(search_y * factor));
         const int sw = static_cast<int>(std::lround(search_w * factor));
         const int sh = static_cast<int>(std::lround(search_h * factor));
+        // Radio = 100 % de la altura (mitad): cápsula completa.
         const int sr = static_cast<int>(std::lround(search_h * factor / 2.0f));
         wl_subsurface_set_position(g_search_subsurface, sx, sy);
         cutefish_surface_blur_v1_set(g_cf_blur, g_search_surface, 0, 0, sw, sh, sr);
@@ -2755,13 +2755,13 @@ static void draw_search_bar(SkCanvas *c, float W, float H, bool glass) {
     ip.setColor(SkColorSetARGB(185, 235, 238, 244));
     ip.setStyle(SkPaint::kStroke_Style);
     ip.setStrokeWidth(2.4f);
-    c->drawCircle(38.0f, 29.0f, 8.0f, ip);
-    c->drawLine(44.0f, 35.0f, 50.0f, 41.0f, ip);
+    c->drawCircle(38.0f, 31.0f, 8.0f, ip);
+    c->drawLine(44.0f, 37.0f, 50.0f, 43.0f, ip);
     if (g_ui.query.empty()) {
-        draw_text(c, "Busca apps, archivos, en internet o pregunta", 68.0f, 39.0f, 20.0f,
+        draw_text(c, "Busca apps, archivos, en internet o pregunta", 68.0f, 41.0f, 20.0f,
                   SkColorSetARGB(195, 235, 238, 244), 0, W - 100.0f);
     } else {
-        draw_text(c, g_ui.query, 68.0f, 39.0f, 22.0f, COL_BLANCO, 0, W - 100.0f);
+        draw_text(c, g_ui.query, 68.0f, 41.0f, 22.0f, COL_BLANCO, 0, W - 100.0f);
         float qw = measure_text(g_ui.query, 22.0f, false);
         float caret_x = std::min(W - 28.0f, 70.0f + qw + 2.0f);
         auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -2769,7 +2769,7 @@ static void draw_search_bar(SkCanvas *c, float W, float H, bool glass) {
         if (blink) {
             SkPaint cp;
             cp.setColor(COL_VERDE);
-            c->drawRect(SkRect::MakeXYWH(caret_x, 16.0f, 2.0f, 30.0f), cp);
+            c->drawRect(SkRect::MakeXYWH(caret_x, 18.0f, 2.0f, 30.0f), cp);
         }
     }
 }
@@ -2778,8 +2778,8 @@ static void draw_ui(SkCanvas *c, float W, float H) {
     // Fondo transparente: se ve el escritorio real detrás de la ventana.
     const float search_w = std::min(660.0f, W - 120.0f);
     const float search_x = (W - search_w) / 2.0f;
-    const float search_y = 44.0f;
-    const float search_h = 62.0f;
+    const float search_y = 42.0f;
+    const float search_h = 66.0f;
 
     // Píldora de búsqueda: si el vidrio de Cutefish está activo se dibuja en
     // una superficie hija con su propio rectángulo glass; si no, aquí.
@@ -2931,9 +2931,8 @@ static void draw_ui(SkCanvas *c, float W, float H) {
                         star.setColor(COL_BLANCO);
                         c->drawPath(sb.detach(), star);
                     }
-                    draw_text(c, res.title, rx + 52.0f, y + 22.0f, 15.0f, COL_BLANCO, 0, rw - 120.0f, true);
-                    draw_text(c, res.subtitle, rx + 52.0f, y + 38.0f, 11.5f,
-                              SkColorSetARGB(180, 210, 222, 245), 0, rw - 120.0f);
+                    draw_text(c, res.title, rx + 52.0f, y + rh / 2.0f + 5.5f, 15.5f, COL_BLANCO, 0,
+                              rw - 120.0f, true);
                     draw_text(c, "IA", rx + rw - 14.0f, y + rh / 2.0f + 4.0f, 12.0f,
                               SkColorSetARGB(165, 215, 226, 248), 2);
                 } else {
