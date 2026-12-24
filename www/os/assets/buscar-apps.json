@@ -131,14 +131,6 @@
       "icon": "googledrive.png"
     },
     {
-      "id": "duck-ai",
-      "name": "Duck.ai (IA)",
-      "description": "Asistente de IA de DuckDuckGo",
-      "url": "https://duck.ai/",
-      "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-      "icon": "duck-ai.png"
-    },
-    {
       "id": "chatgpt",
       "name": "ChatGPT",
       "description": "Asistente de IA de OpenAI",

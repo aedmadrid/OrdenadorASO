@@ -3,7 +3,7 @@
 // Busca archivos (índice en memoria, sin recorrer el disco en cada tecla) y
 // apps instaladas; instala AppImages y Flatpaks en ámbito usuario mostrando
 // el progreso como un quesito de porcentaje; abre apps web con User-Agent
-// propio; integra ArtCraft Launcher y Duck.ai; menú contextual (abrir,
+// propio; integra ArtCraft Launcher, búsqueda en internet y acción de IA; menú contextual (abrir,
 // accesos directos del .desktop, añadir/quitar del dock), recientes arriba de
 // un divisor y descargas con «instalar y abrir» o «solo instalar».
 //
@@ -45,6 +45,7 @@
 #include <climits>
 #include <cmath>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -147,6 +148,7 @@ enum ResType {
     RES_WEB,
     RES_FLATPAK,
     RES_AI,
+    RES_SUGGEST,
     RES_ARTCRAFT,
     RES_DIVIDER,
 };
@@ -246,6 +248,11 @@ static std::atomic<bool> g_files_scanning{false};
 static std::atomic<int> g_files_version{1};
 static int g_seen_files_version = 1;
 static std::chrono::steady_clock::time_point g_files_scanned_at{};
+
+static std::mutex g_suggest_mtx;
+static std::vector<std::string> g_suggestions;
+static std::string g_suggestions_query;
+static std::atomic<uint64_t> g_suggest_gen{0};
 
 struct CachedIcon {
     sk_sp<SkImage> img;
@@ -1105,11 +1112,8 @@ static void record_recent(const std::string &key) {
 
 // ── Apps web: lanzamiento y .desktop para dock/launchpad ─────────────────────
 
-static void launch_web(const WebEnt &w, const std::string &query) {
+static void launch_web(const WebEnt &w, const std::string &) {
     std::string url = w.url;
-    if (w.id == "duck-ai" && !query.empty()) {
-        url = "https://duck.ai/chat?ia=chat&home=1&prompt=1&q=" + url_encode(query);
-    }
     std::string prof = (g_home / ".config/aso-webapps" / w.id).string();
     std::error_code ec;
     fs::create_directories(prof, ec);
@@ -1151,7 +1155,23 @@ static std::string ensure_web_desktop(const WebEnt &w) {
 }
 
 static void ensure_all_web_apps() {
-    for (const auto &w : g_catalog.web) ensure_web_desktop(w);
+    std::set<std::string> keep;
+    for (const auto &w : g_catalog.web) {
+        ensure_web_desktop(w);
+        keep.insert("aso-web-" + w.id + ".desktop");
+    }
+    // Eliminar accesos de apps web que ya no están en el catálogo.
+    std::error_code ec;
+    fs::path dir = g_home / ".local/share/applications";
+    if (!fs::is_directory(dir, ec)) return;
+    for (const auto &entry : fs::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::string name = entry.path().filename().string();
+        if (name.rfind("aso-web-", 0) == 0 && name.size() > 10 &&
+            name.compare(name.size() - 8, 8, ".desktop") == 0 && !keep.count(name)) {
+            fs::remove(entry.path(), ec);
+        }
+    }
 }
 
 // ── Índice eficiente de archivos ─────────────────────────────────────────────
@@ -1265,27 +1285,6 @@ static bool artcraft_installed(const ArtcraftEnt &a) {
 static std::vector<Result> build_results() {
     std::vector<Result> all;
     std::string q = lower_str(trim_str(g_ui.query));
-
-    // Opción de IA (Duck.ai).
-    {
-        Result ai;
-        ai.type = RES_AI;
-        ai.key = "ai:duck";
-        ai.catalog_id = "duck-ai";
-        ai.title = q.empty() ? "Duck.ai" : ("Preguntar a Duck.ai: " + trim_str(g_ui.query));
-        ai.subtitle = q.empty() ? "Asistente de IA de DuckDuckGo" : "Abrir Duck.ai con esta pregunta";
-        ai.badge = "IA";
-        for (const auto &w : g_catalog.web) {
-            if (w.id == "duck-ai") {
-                ai.icon_path = catalog_icon_or_resolve(w.icon);
-                ai.desktop_id = "aso-web-duck-ai";
-                ai.pinned = g_pinned.count(ai.desktop_id) > 0;
-                break;
-            }
-        }
-        ai.installed = true;
-        all.push_back(std::move(ai));
-    }
 
     // Apps instaladas.
     for (const auto &a : g_apps) {
@@ -1410,6 +1409,50 @@ static std::vector<Result> build_results() {
         all.push_back(std::move(r));
     }
 
+    // Acción de IA y autocompletados de internet encima de los resultados.
+    const std::string raw_query = trim_str(g_ui.query);
+    std::vector<Result> special;
+    if (!raw_query.empty()) {
+        int words = 0;
+        {
+            std::istringstream ws(raw_query);
+            std::string w;
+            while (ws >> w) ++words;
+        }
+        // La acción de IA solo aparece cuando la pregunta tiene más de 3 palabras.
+        if (words > 3) {
+            Result ai;
+            ai.type = RES_AI;
+            ai.key = "ai:duck";
+            ai.title = "Preguntar a la IA";
+            ai.subtitle = "Abrir la IA con esta pregunta";
+            ai.badge = "IA";
+            ai.data = raw_query;
+            ai.installed = true;
+            special.push_back(std::move(ai));
+        }
+
+        std::vector<std::string> suggestions;
+        {
+            std::lock_guard<std::mutex> lk(g_suggest_mtx);
+            if (g_suggestions_query == raw_query) suggestions = g_suggestions;
+        }
+        int added = 0;
+        for (const auto &phrase : suggestions) {
+            if (phrase.empty()) continue;
+            Result r;
+            r.type = RES_SUGGEST;
+            r.key = "suggest:" + phrase;
+            r.title = phrase;
+            r.subtitle = "Buscar en internet";
+            r.badge = "Buscar";
+            r.data = phrase;
+            r.installed = true;
+            special.push_back(std::move(r));
+            if (++added >= 5) break;
+        }
+    }
+
     // Recientes arriba de un divisor, sin duplicarse en la lista inferior.
     std::vector<Result> recent_results;
     std::set<std::string> recent_keys;
@@ -1423,6 +1466,7 @@ static std::vector<Result> build_results() {
         }
     }
     std::vector<Result> final_list;
+    for (auto &r : special) final_list.push_back(std::move(r));
     if (!recent_results.empty()) {
         for (auto &r : recent_results) final_list.push_back(std::move(r));
         Result div;
@@ -1434,7 +1478,7 @@ static std::vector<Result> build_results() {
             final_list.push_back(std::move(r));
         }
     } else {
-        final_list = std::move(all);
+        for (auto &r : all) final_list.push_back(std::move(r));
     }
     return final_list;
 }
@@ -1456,14 +1500,23 @@ static void refresh_results() {
         }
     }
     if (g_ui.selected < 0) {
-        g_ui.selected = 0;
-        for (size_t i = 0; i < g_ui.results.size(); ++i) {
-            if (g_ui.results[i].type != RES_DIVIDER) {
-                g_ui.selected = static_cast<int>(i);
-                break;
+        g_ui.selected = -1;
+        auto pick = [&](int mode) {
+            for (size_t i = 0; i < g_ui.results.size(); ++i) {
+                int t = g_ui.results[i].type;
+                if (t == RES_DIVIDER) continue;
+                if (mode == 0 && t != RES_AI && t != RES_SUGGEST) { g_ui.selected = static_cast<int>(i); return true; }
+                if (mode == 1 && t == RES_SUGGEST) { g_ui.selected = static_cast<int>(i); return true; }
+                if (mode == 2 && t == RES_AI) { g_ui.selected = static_cast<int>(i); return true; }
+            }
+            return false;
+        };
+        // Prioridad: app/archivo real; si no hay, primer autocompletado; luego IA.
+        if (!pick(0) && !pick(1) && !pick(2)) {
+            for (size_t i = 0; i < g_ui.results.size(); ++i) {
+                if (g_ui.results[i].type != RES_DIVIDER) { g_ui.selected = static_cast<int>(i); break; }
             }
         }
-        if (g_ui.results.empty()) g_ui.selected = -1;
     }
     g_ui.scroll = 0;
     if (g_ui.ctx_open) {
@@ -1471,6 +1524,64 @@ static void refresh_results() {
         g_ui.ctx_items.clear();
     }
     mark_dirty();
+}
+
+static void clear_suggestions() {
+    g_suggest_gen.fetch_add(1);
+    std::lock_guard<std::mutex> lk(g_suggest_mtx);
+    g_suggestions.clear();
+    g_suggestions_query.clear();
+}
+
+static void start_suggest_fetch(const std::string &raw_query) {
+    uint64_t gen = g_suggest_gen.fetch_add(1) + 1;
+    std::string q = trim_str(raw_query);
+    if (q.size() < 2) {
+        std::lock_guard<std::mutex> lk(g_suggest_mtx);
+        g_suggestions.clear();
+        g_suggestions_query.clear();
+        return;
+    }
+    std::thread([q, gen]() {
+        // Pequeño debounce para no lanzar curl en cada tecla.
+        std::this_thread::sleep_for(std::chrono::milliseconds(220));
+        if (g_suggest_gen.load() != gen) return;
+        std::string url = "https://duckduckgo.com/ac/?q=" + url_encode(q) + "&type=list&kl=es-es";
+        std::string cmd = "curl -fsSL --connect-timeout 4 --max-time 6 -A " +
+                          shell_quote("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36") + " " +
+                          shell_quote(url) + " 2>/dev/null";
+        std::string out = run_capture(cmd);
+        if (g_suggest_gen.load() != gen) return;
+        std::vector<std::string> parsed;
+        try {
+            json j = json::parse(out);
+            const json *arr = nullptr;
+            if (j.is_array() && j.size() >= 2 && j[1].is_array()) arr = &j[1];
+            else if (j.is_array()) arr = &j;
+            if (arr) {
+                for (const auto &e : *arr) {
+                    std::string phrase;
+                    if (e.is_string()) phrase = e.get<std::string>();
+                    else if (e.is_object() && e.contains("phrase") && e["phrase"].is_string())
+                        phrase = e["phrase"].get<std::string>();
+                    phrase = trim_str(phrase);
+                    if (phrase.empty() || phrase.size() > 240) continue;
+                    parsed.push_back(phrase);
+                    if (parsed.size() >= 5) break;
+                }
+            }
+        } catch (...) {
+        }
+        post_task([q, gen, parsed = std::move(parsed)]() mutable {
+            if (g_suggest_gen.load() != gen) return;
+            {
+                std::lock_guard<std::mutex> lk(g_suggest_mtx);
+                g_suggestions = std::move(parsed);
+                g_suggestions_query = q;
+            }
+            refresh_results();
+        });
+    }).detach();
 }
 
 // ── Instalaciones con progreso ───────────────────────────────────────────────
@@ -1852,16 +1963,17 @@ static void execute_result(const Result &r) {
             launcher_hide();
             break;
         }
+        case RES_SUGGEST: {
+            std::string q = r.data.empty() ? trim_str(g_ui.query) : r.data;
+            std::string url = "https://duckduckgo.com/?q=" + url_encode(q);
+            run_background("google-chrome-aso " + shell_quote(url));
+            launcher_hide();
+            break;
+        }
         case RES_AI: {
-            WebEnt w;
-            w.id = "duck-ai";
-            w.name = "Duck.ai";
-            w.url = "https://duck.ai/";
-            for (const auto &cw : g_catalog.web) {
-                if (cw.id == "duck-ai") { w = cw; break; }
-            }
-            launch_web(w, g_ui.query);
-            record_recent("ai:duck");
+            std::string q = r.data.empty() ? trim_str(g_ui.query) : r.data;
+            std::string url = "https://duck.ai/chat?ia=chat&home=1&prompt=1&q=" + url_encode(q);
+            run_background("google-chrome-aso " + shell_quote(url));
             launcher_hide();
             break;
         }
@@ -1891,7 +2003,7 @@ static void execute_result(const Result &r) {
 
 static std::vector<ContextItem> build_context_items(const Result &r) {
     std::vector<ContextItem> items;
-    if (r.type == RES_DIVIDER) return items;
+    if (r.type == RES_DIVIDER || r.type == RES_AI || r.type == RES_SUGGEST) return items;
     InstallState st;
     if (install_state_for(r.key, st)) {
         items.push_back({st.phase + "… " + std::to_string(st.progress) + " %", "", false});
@@ -1907,13 +2019,9 @@ static std::vector<ContextItem> build_context_items(const Result &r) {
             if (r.pinned) items.push_back({"Eliminar del dock", "dock_unpin", false});
             else items.push_back({"Añadir al dock", "dock_pin", false});
         }
-    } else if (r.type == RES_WEB || r.type == RES_AI) {
+    } else if (r.type == RES_WEB) {
         items.push_back({"Abrir", "open", false});
-        if (r.type == RES_WEB && !r.desktop_id.empty()) {
-            items.push_back({"", "", true});
-            if (r.pinned) items.push_back({"Eliminar del dock", "dock_unpin", false});
-            else items.push_back({"Añadir al dock", "dock_pin", false});
-        } else if (r.type == RES_AI && !r.desktop_id.empty()) {
+        if (!r.desktop_id.empty()) {
             items.push_back({"", "", true});
             if (r.pinned) items.push_back({"Eliminar del dock", "dock_unpin", false});
             else items.push_back({"Añadir al dock", "dock_pin", false});
@@ -1959,7 +2067,7 @@ static void execute_context_action(const Result &r, const std::string &action) {
         }
     } else if (action == "dock_pin" || action == "dock_unpin") {
         bool add = action == "dock_pin";
-        if (r.type == RES_WEB || r.type == RES_AI) ensure_and_pin_web(r, add);
+        if (r.type == RES_WEB) ensure_and_pin_web(r, add);
         else dock_toggle_app(r, add);
     } else if (action == "install_open" || action == "install_only") {
         bool open_after = action == "install_open";
@@ -2006,6 +2114,7 @@ static void release_ui_resources() {
     g_ui.ctx_open = false;
     g_ui.ctx_items.clear();
     g_ui.hover_action.clear();
+    clear_suggestions();
     malloc_trim(0);
 }
 
@@ -2292,7 +2401,7 @@ static bool ensure_sdl() {
 static void launcher_show() {
     if (g_ui.visible) return;
     if (!ensure_sdl()) return;
-    g_win = SDL_CreateWindow("Busca apps y archivos", 1280, 800,
+    g_win = SDL_CreateWindow("Busca apps, archivos, en internet o pregunta", 1280, 800,
                              SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS | SDL_WINDOW_TRANSPARENT |
                              SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!g_win) {
@@ -2320,6 +2429,8 @@ static void launcher_show() {
     g_ui.ctx_items.clear();
     g_ui.hover_action.clear();
     load_catalog();
+    ensure_all_web_apps();
+    clear_suggestions();
     scan_apps();
     g_pinned = load_pinned();
     refresh_results();
@@ -2337,10 +2448,12 @@ static void set_query(const std::string &q) {
     if (g_ui.query.size() > 200) g_ui.query.resize(200);
     if (g_ui.query.size() >= 2) start_file_index_scan(false);
     refresh_results();
+    start_suggest_fetch(g_ui.query);
 }
 
 struct GridRow {
     bool divider = false;
+    bool full = false;
     int divider_index = -1;
     std::vector<int> items;
 };
@@ -2349,33 +2462,46 @@ static std::vector<GridRow> build_grid_rows(int cols) {
     cols = std::max(1, cols);
     std::vector<GridRow> rows;
     std::vector<int> cur;
+    std::vector<int> special_cur;
+    auto flush_cur = [&]() {
+        if (!cur.empty()) {
+            GridRow row;
+            row.items = std::move(cur);
+            cur.clear();
+            rows.push_back(std::move(row));
+        }
+    };
+    auto flush_special = [&]() {
+        for (size_t i = 0; i < special_cur.size(); i += 2) {
+            GridRow row;
+            row.full = true;
+            row.items.push_back(special_cur[i]);
+            if (i + 1 < special_cur.size()) row.items.push_back(special_cur[i + 1]);
+            rows.push_back(std::move(row));
+        }
+        special_cur.clear();
+    };
     for (int i = 0; i < static_cast<int>(g_ui.results.size()); ++i) {
-        if (g_ui.results[static_cast<size_t>(i)].type == RES_DIVIDER) {
-            if (!cur.empty()) {
-                GridRow row;
-                row.items = std::move(cur);
-                cur.clear();
-                rows.push_back(std::move(row));
-            }
+        int type = g_ui.results[static_cast<size_t>(i)].type;
+        if (type == RES_DIVIDER) {
+            flush_cur();
+            flush_special();
             GridRow div;
             div.divider = true;
             div.divider_index = i;
             rows.push_back(std::move(div));
+        } else if (type == RES_AI || type == RES_SUGGEST) {
+            flush_cur();
+            special_cur.push_back(i);
+            if (special_cur.size() >= 2) flush_special();
         } else {
+            flush_special();
             cur.push_back(i);
-            if (static_cast<int>(cur.size()) >= cols) {
-                GridRow row;
-                row.items = std::move(cur);
-                cur.clear();
-                rows.push_back(std::move(row));
-            }
+            if (static_cast<int>(cur.size()) >= cols) flush_cur();
         }
     }
-    if (!cur.empty()) {
-        GridRow row;
-        row.items = std::move(cur);
-        rows.push_back(std::move(row));
-    }
+    flush_cur();
+    flush_special();
     return rows;
 }
 
@@ -2632,7 +2758,8 @@ static void draw_search_bar(SkCanvas *c, float W, float H, bool glass) {
     c->drawCircle(38.0f, 29.0f, 8.0f, ip);
     c->drawLine(44.0f, 35.0f, 50.0f, 41.0f, ip);
     if (g_ui.query.empty()) {
-        draw_text(c, "Busca apps y archivos", 68.0f, 39.0f, 20.0f, SkColorSetARGB(195, 235, 238, 244), 0, W - 100.0f);
+        draw_text(c, "Busca apps, archivos, en internet o pregunta", 68.0f, 39.0f, 20.0f,
+                  SkColorSetARGB(195, 235, 238, 244), 0, W - 100.0f);
     } else {
         draw_text(c, g_ui.query, 68.0f, 39.0f, 22.0f, COL_BLANCO, 0, W - 100.0f);
         float qw = measure_text(g_ui.query, 22.0f, false);
@@ -2690,7 +2817,11 @@ static void draw_ui(SkCanvas *c, float W, float H) {
     const float avail = std::max(40.0f, rows_bottom - rows_y0);
     const float cell_h = 114.0f;
     const float div_h = 26.0f;
-    auto row_h = [&](const GridRow &row) { return row.divider ? div_h : cell_h; };
+    auto row_h = [&](const GridRow &row) {
+        if (row.divider) return div_h;
+        if (row.full) return 48.0f;
+        return cell_h;
+    };
 
     int selected_row = -1;
     for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
@@ -2753,6 +2884,83 @@ static void draw_ui(SkCanvas *c, float W, float H) {
             y += rh;
             continue;
         }
+        if (row.full && !row.items.empty()) {
+            const int count = static_cast<int>(row.items.size());
+            const float gap = 12.0f;
+            const float full_w = panel_w - 32.0f;
+            const bool single_ai = count == 1 && !row.items.empty() &&
+                                   row.items.front() >= 0 &&
+                                   row.items.front() < static_cast<int>(g_ui.results.size()) &&
+                                   g_ui.results[static_cast<size_t>(row.items.front())].type == RES_AI;
+            const float cw = single_ai ? full_w : (full_w - gap) / 2.0f;
+            for (int ci = 0; ci < count; ++ci) {
+                int idx = row.items[static_cast<size_t>(ci)];
+                if (idx < 0 || idx >= static_cast<int>(g_ui.results.size())) continue;
+                const Result &res = g_ui.results[static_cast<size_t>(idx)];
+                std::string act = "row:" + std::to_string(idx);
+                bool selected = idx == g_ui.selected;
+                bool hover = g_ui.hover_action == act;
+                const float rx = x0 + static_cast<float>(ci) * (cw + gap);
+                const float rw = cw;
+                if (res.type == RES_AI) {
+                    fill_round(c, rx, y + 3.0f, rw, rh - 7.0f, 14.0f,
+                               selected ? SkColorSetARGB(112, 42, 118, 255)
+                                        : hover ? SkColorSetARGB(82, 42, 118, 255)
+                                                : SkColorSetARGB(48, 42, 118, 255));
+                    if (selected) stroke_round(c, rx, y + 3.0f, rw, rh - 7.0f, 14.0f,
+                                               SkColorSetARGB(225, 110, 175, 255), 1.5f);
+                    const float icon_s = 30.0f;
+                    const float ix = rx + 12.0f;
+                    const float iy = y + (rh - icon_s) / 2.0f;
+                    fill_round(c, ix, iy, icon_s, icon_s, 9.0f, SkColorSetRGB(0x2f, 0x7a, 0xf6));
+                    {
+                        SkPathBuilder sb;
+                        const float scx = ix + icon_s / 2.0f, scy = iy + icon_s / 2.0f;
+                        const float outer = 7.8f, inner = 2.5f;
+                        for (int k = 0; k < 8; ++k) {
+                            const float ang = -1.57079632679f + static_cast<float>(k) * 0.78539816339f;
+                            const float rr = (k % 2 == 0) ? outer : inner;
+                            const float xx = scx + std::cos(ang) * rr;
+                            const float yy = scy + std::sin(ang) * rr;
+                            if (k == 0) sb.moveTo(xx, yy);
+                            else sb.lineTo(xx, yy);
+                        }
+                        sb.close();
+                        SkPaint star;
+                        star.setAntiAlias(true);
+                        star.setColor(COL_BLANCO);
+                        c->drawPath(sb.detach(), star);
+                    }
+                    draw_text(c, res.title, rx + 52.0f, y + 22.0f, 15.0f, COL_BLANCO, 0, rw - 120.0f, true);
+                    draw_text(c, res.subtitle, rx + 52.0f, y + 38.0f, 11.5f,
+                              SkColorSetARGB(180, 210, 222, 245), 0, rw - 120.0f);
+                    draw_text(c, "IA", rx + rw - 14.0f, y + rh / 2.0f + 4.0f, 12.0f,
+                              SkColorSetARGB(165, 215, 226, 248), 2);
+                } else {
+                    fill_round(c, rx, y + 3.0f, rw, rh - 7.0f, 12.0f,
+                               selected ? SkColorSetARGB(62, 255, 255, 255)
+                                        : hover ? SkColorSetARGB(34, 255, 255, 255)
+                                                : SkColorSetARGB(16, 255, 255, 255));
+                    if (selected) stroke_round(c, rx, y + 3.0f, rw, rh - 7.0f, 12.0f,
+                                               SkColorSetARGB(190, 0x36, 0xe4, 0x52), 1.5f);
+                    SkPaint mp;
+                    mp.setAntiAlias(true);
+                    mp.setColor(SkColorSetARGB(205, 220, 228, 242));
+                    mp.setStyle(SkPaint::kStroke_Style);
+                    mp.setStrokeWidth(1.7f);
+                    const float mcy = y + rh / 2.0f;
+                    c->drawCircle(rx + 18.0f, mcy - 1.5f, 4.6f, mp);
+                    c->drawLine(rx + 21.5f, mcy + 2.0f, rx + 25.0f, mcy + 5.5f, mp);
+                    std::string shown = elide_text(res.title, 14.0f, false, rw - 150.0f);
+                    draw_text(c, shown, rx + 36.0f, mcy + 5.0f, 14.0f, COL_TEXTO, 0, 0.0f);
+                    draw_text(c, "Internet", rx + rw - 14.0f, mcy + 4.5f, 11.5f,
+                              SkColorSetARGB(145, 210, 220, 238), 2);
+                }
+                add_hit(rx, y + 3.0f, rw, rh - 7.0f, act);
+            }
+            y += rh;
+            continue;
+        }
         for (int ci = 0; ci < static_cast<int>(row.items.size()); ++ci) {
             int idx = row.items[static_cast<size_t>(ci)];
             if (idx < 0 || idx >= static_cast<int>(g_ui.results.size())) continue;
@@ -2789,7 +2997,7 @@ static void draw_ui(SkCanvas *c, float W, float H) {
                 std::string letter = "?";
                 if (res.type == RES_FILE) letter = "F";
                 else if (res.type == RES_WEB) letter = "W";
-                else if (res.type == RES_AI) letter = "✦";
+                else if (res.type == RES_AI) letter = "IA";
                 else if (res.type == RES_APPIMAGE) letter = "↓";
                 else if (res.type == RES_FLATPAK) letter = "P";
                 else if (res.type == RES_ARTCRAFT) letter = "C";
@@ -2801,7 +3009,7 @@ static void draw_ui(SkCanvas *c, float W, float H) {
             }
 
             bool show_cross = !res.installed && res.type != RES_WEB && res.type != RES_AI &&
-                              res.type != RES_FILE && res.type != RES_DIVIDER;
+                              res.type != RES_SUGGEST && res.type != RES_FILE && res.type != RES_DIVIDER;
             float title_max = cell_w - 22.0f - (show_cross ? 18.0f : 0.0f);
             std::string shown_title = elide_text(res.title, 14.0f, true, title_max);
             float tw = measure_text(shown_title, 14.0f, true);
@@ -2834,7 +3042,7 @@ static void draw_ui(SkCanvas *c, float W, float H) {
         draw_text(c, g_ui.status, px + panel_w / 2.0f, fy, 12.5f, g_ui.status_error ? COL_ROJO : COL_VERDE, 1,
                   panel_w - 48.0f);
     } else {
-        draw_text(c, "Flechas navegar · Enter abrir/instalar · clic derecho opciones · Esc cerrar",
+        draw_text(c, "Flechas navegar · Enter abrir/buscar/instalar · clic derecho opciones · Esc cerrar",
                   px + panel_w / 2.0f, fy, 11.5f, SkColorSetARGB(125, 255, 255, 255), 1, panel_w - 48.0f);
     }
 
