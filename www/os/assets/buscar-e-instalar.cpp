@@ -170,6 +170,7 @@ struct Result {
     std::string catalog_id;
     std::string appimage_path;
     long long download_size = 0;
+    bool top_shelf = false;
 };
 
 struct InstallState {
@@ -207,6 +208,14 @@ struct UI {
     std::vector<ContextItem> ctx_items;
     int ctx_sel = -1;
     float ctx_x = 0.0f, ctx_y = 0.0f;
+
+    // Arrastrar para reordenar la fila superior (apps instaladas/web abiertas).
+    int drag_idx = -1;
+    bool drag_active = false;
+    float drag_start_x = 0.0f, drag_start_y = 0.0f;
+    float drag_x = 0.0f, drag_y = 0.0f;
+    int drag_target_idx = -1;
+    bool drag_insert_after = false;
 };
 
 struct Hit {
@@ -220,6 +229,8 @@ static std::vector<InstalledApp> g_apps;
 static std::set<std::string> g_installed_flatpaks;
 static std::set<std::string> g_pinned;
 static std::vector<std::string> g_recent;
+static std::vector<std::string> g_opened_web;
+static std::vector<std::string> g_top_order;
 static fs::path g_home;
 static fs::path g_catalog_icons_dir;
 static std::string g_sock_path;
@@ -262,6 +273,11 @@ struct CachedIcon {
 static std::map<std::string, CachedIcon> g_icon_cache;
 static std::map<std::string, std::string> g_icon_path_cache;
 static std::vector<Hit> g_hits;
+struct TopSlot {
+    int idx = -1;
+    float x = 0, y = 0, w = 0, h = 0;
+};
+static std::vector<TopSlot> g_top_slots;
 static int g_grid_cols = 7;
 static int g_grid_total_rows = 1;
 static wl_display *g_wl_display = nullptr;
@@ -1078,6 +1094,8 @@ static bool dock_pin_dbus(const std::string &desktop_id, bool add) {
 
 static void load_history() {
     g_recent.clear();
+    g_opened_web.clear();
+    g_top_order.clear();
     std::ifstream in(g_home / ".config/aso-buscar/history.json");
     if (!in) return;
     try {
@@ -1086,6 +1104,29 @@ static void load_history() {
             for (const auto &r : j["recent"]) {
                 if (r.is_string()) g_recent.push_back(r.get<std::string>());
                 if (g_recent.size() >= 8) break;
+            }
+        }
+        bool has_opened = j.contains("opened_web") && j["opened_web"].is_array();
+        if (has_opened) {
+            for (const auto &r : j["opened_web"]) {
+                if (!r.is_string()) continue;
+                std::string k = r.get<std::string>();
+                if (!k.empty() && std::find(g_opened_web.begin(), g_opened_web.end(), k) == g_opened_web.end())
+                    g_opened_web.push_back(k);
+            }
+        } else {
+            // Migración: las webs abiertas que estuvieran en recientes.
+            for (const auto &k : g_recent) {
+                if (k.rfind("web:", 0) == 0 && std::find(g_opened_web.begin(), g_opened_web.end(), k) == g_opened_web.end())
+                    g_opened_web.push_back(k);
+            }
+        }
+        if (j.contains("top_order") && j["top_order"].is_array()) {
+            for (const auto &r : j["top_order"]) {
+                if (!r.is_string()) continue;
+                std::string k = r.get<std::string>();
+                if (!k.empty() && std::find(g_top_order.begin(), g_top_order.end(), k) == g_top_order.end())
+                    g_top_order.push_back(k);
             }
         }
     } catch (...) {
@@ -1099,6 +1140,8 @@ static void save_history() {
     if (!out) return;
     json j;
     j["recent"] = g_recent;
+    j["opened_web"] = g_opened_web;
+    j["top_order"] = g_top_order;
     out << j.dump(2) << "\n";
 }
 
@@ -1107,6 +1150,61 @@ static void record_recent(const std::string &key) {
     g_recent.erase(std::remove(g_recent.begin(), g_recent.end(), key), g_recent.end());
     g_recent.insert(g_recent.begin(), key);
     if (g_recent.size() > 8) g_recent.resize(8);
+    save_history();
+}
+
+static void record_opened_web(const std::string &key) {
+    if (key.empty()) return;
+    if (std::find(g_opened_web.begin(), g_opened_web.end(), key) == g_opened_web.end()) {
+        g_opened_web.push_back(key);
+        save_history();
+    }
+}
+
+static void remove_opened_web(const std::string &key) {
+    g_opened_web.erase(std::remove(g_opened_web.begin(), g_opened_web.end(), key), g_opened_web.end());
+    g_top_order.erase(std::remove(g_top_order.begin(), g_top_order.end(), key), g_top_order.end());
+    save_history();
+}
+
+static std::vector<std::string> full_top_universe() {
+    std::vector<std::string> out;
+    std::set<std::string> seen;
+    for (const auto &a : g_apps) {
+        std::string k = "app:" + a.id;
+        if (seen.insert(k).second) out.push_back(k);
+    }
+    for (const auto &w : g_catalog.web) {
+        std::string k = "web:" + w.id;
+        if (std::find(g_opened_web.begin(), g_opened_web.end(), k) != g_opened_web.end() && seen.insert(k).second)
+            out.push_back(k);
+    }
+    return out;
+}
+
+static std::vector<std::string> ordered_top_universe() {
+    std::vector<std::string> universe = full_top_universe();
+    std::set<std::string> uset(universe.begin(), universe.end());
+    std::vector<std::string> out;
+    std::set<std::string> seen;
+    for (const auto &k : g_top_order) {
+        if (uset.count(k) && seen.insert(k).second) out.push_back(k);
+    }
+    for (const auto &k : universe) {
+        if (seen.insert(k).second) out.push_back(k);
+    }
+    return out;
+}
+
+static void reorder_top_key(const std::string &moved, const std::string &target, bool insert_after) {
+    if (moved.empty() || target.empty() || moved == target) return;
+    std::vector<std::string> order = ordered_top_universe();
+    order.erase(std::remove(order.begin(), order.end(), moved), order.end());
+    auto it = std::find(order.begin(), order.end(), target);
+    if (it == order.end()) return;
+    size_t pos = static_cast<size_t>(it - order.begin()) + (insert_after ? 1 : 0);
+    order.insert(order.begin() + static_cast<long>(pos), moved);
+    g_top_order = std::move(order);
     save_history();
 }
 
@@ -1126,6 +1224,7 @@ static bool launch_web_by_id(const std::string &id) {
     for (const auto &w : g_catalog.web) {
         if (w.id == id) {
             launch_web(w, "");
+            record_opened_web("web:" + w.id);
             return true;
         }
     }
@@ -1452,33 +1551,39 @@ static std::vector<Result> build_results() {
         }
     }
 
-    // Recientes arriba de un divisor, sin duplicarse en la lista inferior.
-    std::vector<Result> recent_results;
-    std::set<std::string> recent_keys;
-    for (const auto &rk : g_recent) {
-        for (const auto &r : all) {
-            if (r.key == rk && !recent_keys.count(rk) && r.type != RES_DIVIDER) {
-                recent_results.push_back(r);
-                recent_keys.insert(rk);
-                break;
-            }
+    // Parte superior: apps realmente instaladas + apps web abiertas.
+    // Se separan con un divisor horizontal y se pueden reordenar arrastrando.
+    std::vector<std::string> top_order = ordered_top_universe();
+    std::set<std::string> top_universe(top_order.begin(), top_order.end());
+    std::set<std::string> opened_set(g_opened_web.begin(), g_opened_web.end());
+    std::map<std::string, Result> top_by_key;
+    std::vector<Result> rest;
+    for (auto &r : all) {
+        bool is_top = false;
+        if (r.type == RES_APP && top_universe.count(r.key)) is_top = true;
+        else if (r.type == RES_WEB && opened_set.count(r.key)) is_top = true;
+        if (is_top) top_by_key[r.key] = std::move(r);
+        else rest.push_back(std::move(r));
+    }
+    std::vector<Result> top_results;
+    for (const auto &key : top_order) {
+        auto it = top_by_key.find(key);
+        if (it != top_by_key.end()) {
+            it->second.top_shelf = true;
+            top_results.push_back(std::move(it->second));
         }
     }
+
     std::vector<Result> final_list;
-    for (auto &r : special) final_list.push_back(std::move(r));
-    if (!recent_results.empty()) {
-        for (auto &r : recent_results) final_list.push_back(std::move(r));
+    for (auto &r : top_results) final_list.push_back(std::move(r));
+    if (!top_results.empty()) {
         Result div;
         div.type = RES_DIVIDER;
         div.key = "divider";
         final_list.push_back(std::move(div));
-        for (auto &r : all) {
-            if (recent_keys.count(r.key)) continue;
-            final_list.push_back(std::move(r));
-        }
-    } else {
-        for (auto &r : all) final_list.push_back(std::move(r));
     }
+    for (auto &r : special) final_list.push_back(std::move(r));
+    for (auto &r : rest) final_list.push_back(std::move(r));
     return final_list;
 }
 
@@ -1956,6 +2061,7 @@ static void execute_result(const Result &r) {
                 if (w.id == r.catalog_id) {
                     launch_web(w, g_ui.query);
                     record_recent(r.key);
+                    record_opened_web(r.key);
                     break;
                 }
             }
@@ -2025,6 +2131,10 @@ static std::vector<ContextItem> build_context_items(const Result &r) {
             if (r.pinned) items.push_back({"Eliminar del dock", "dock_unpin", false});
             else items.push_back({"Añadir al dock", "dock_pin", false});
         }
+        if (r.top_shelf) {
+            items.push_back({"", "", true});
+            items.push_back({"Eliminar", "top_remove", false});
+        }
     } else if (r.type == RES_FILE) {
         items.push_back({"Abrir", "open", false});
         items.push_back({"Abrir carpeta contenedora", "open_parent", false});
@@ -2068,6 +2178,11 @@ static void execute_context_action(const Result &r, const std::string &action) {
         bool add = action == "dock_pin";
         if (r.type == RES_WEB) ensure_and_pin_web(r, add);
         else dock_toggle_app(r, add);
+    } else if (action == "top_remove") {
+        if (r.top_shelf && r.type == RES_WEB) {
+            remove_opened_web(r.key);
+            refresh_results();
+        }
     } else if (action == "install_open" || action == "install_only") {
         bool open_after = action == "install_open";
         if (r.type == RES_APPIMAGE) start_appimage_install(r, open_after);
@@ -2475,11 +2590,15 @@ static void launcher_show() {
     g_ui.ctx_open = false;
     g_ui.ctx_items.clear();
     g_ui.hover_action.clear();
+    g_ui.drag_idx = -1;
+    g_ui.drag_active = false;
+    g_ui.drag_target_idx = -1;
     load_catalog();
     ensure_all_web_apps();
     clear_suggestions();
     scan_apps();
     g_pinned = load_pinned();
+    load_history();
     refresh_results();
     start_file_index_scan(false);
     mark_dirty();
@@ -2719,6 +2838,7 @@ static void handle_text(const char *text) {
 }
 
 static void fill_hover(float lx, float ly) {
+    if (g_ui.drag_idx >= 0) return;
     std::string found;
     for (auto it = g_hits.rbegin(); it != g_hits.rend(); ++it) {
         if (lx >= it->x && lx <= it->x + it->w && ly >= it->y && ly <= it->y + it->h) {
@@ -2729,6 +2849,77 @@ static void fill_hover(float lx, float ly) {
     if (found != g_ui.hover_action) {
         g_ui.hover_action = found;
         mark_dirty();
+    }
+}
+
+static void drag_motion(float lx, float ly) {
+    auto &u = g_ui;
+    if (u.drag_idx < 0) return;
+    u.drag_x = lx;
+    u.drag_y = ly;
+    if (!u.drag_active) {
+        float dx = lx - u.drag_start_x;
+        float dy = ly - u.drag_start_y;
+        if (dx * dx + dy * dy >= 49.0f) u.drag_active = true;
+    }
+    if (u.drag_active) {
+        int best = -1;
+        bool after = false;
+        float best_dist = 1e30f;
+        for (const auto &sl : g_top_slots) {
+            if (lx >= sl.x - 6.0f && lx <= sl.x + sl.w + 6.0f &&
+                ly >= sl.y - 10.0f && ly <= sl.y + sl.h + 10.0f) {
+                best = sl.idx;
+                after = lx > sl.x + sl.w * 0.5f;
+                best_dist = 0.0f;
+                break;
+            }
+        }
+        if (best < 0) {
+            for (const auto &sl : g_top_slots) {
+                float cx = sl.x + sl.w * 0.5f;
+                float cy = sl.y + sl.h * 0.5f;
+                float dx = lx - cx, dy = ly - cy;
+                float d = dx * dx + dy * dy;
+                if (d < best_dist) {
+                    best_dist = d;
+                    best = sl.idx;
+                    after = lx > cx;
+                }
+            }
+        }
+        if (best < 0) best = u.drag_idx;
+        u.drag_target_idx = best;
+        u.drag_insert_after = after;
+    }
+    mark_dirty();
+}
+
+static void mouse_up(float lx, float ly) {
+    (void)lx;
+    (void)ly;
+    auto &u = g_ui;
+    if (u.drag_idx < 0) return;
+    int src = u.drag_idx;
+    bool active = u.drag_active;
+    int tgt = u.drag_target_idx;
+    bool after = u.drag_insert_after;
+    std::string src_key, tgt_key;
+    if (src >= 0 && src < static_cast<int>(u.results.size())) src_key = u.results[static_cast<size_t>(src)].key;
+    if (tgt >= 0 && tgt < static_cast<int>(u.results.size())) tgt_key = u.results[static_cast<size_t>(tgt)].key;
+    u.drag_idx = -1;
+    u.drag_active = false;
+    u.drag_target_idx = -1;
+    if (active) {
+        if (!src_key.empty() && !tgt_key.empty() && src_key != tgt_key) {
+            reorder_top_key(src_key, tgt_key, after);
+            u.selected = src;
+            refresh_results();
+        }
+        mark_dirty();
+    } else {
+        u.selected = src;
+        run_selected();
     }
 }
 
@@ -2759,6 +2950,16 @@ static void click_at(float lx, float ly) {
                 int idx = std::atoi(it->action.substr(4).c_str());
                 if (idx >= 0 && idx < static_cast<int>(g_ui.results.size())) {
                     g_ui.selected = idx;
+                    if (g_ui.results[static_cast<size_t>(idx)].top_shelf) {
+                        g_ui.drag_idx = idx;
+                        g_ui.drag_active = false;
+                        g_ui.drag_start_x = g_ui.drag_x = lx;
+                        g_ui.drag_start_y = g_ui.drag_y = ly;
+                        g_ui.drag_target_idx = idx;
+                        g_ui.drag_insert_after = false;
+                        mark_dirty();
+                        return;
+                    }
                     run_selected();
                 }
             }
@@ -2825,6 +3026,7 @@ static void draw_search_bar(SkCanvas *c, float W, float H, bool glass) {
 }
 
 static void draw_ui(SkCanvas *c, float W, float H) {
+    g_top_slots.clear();
     // Fondo transparente: se ve el escritorio real detrás de la ventana.
     const float search_w = std::min(660.0f, W - 120.0f);
     const float search_x = (W - search_w) / 2.0f;
@@ -2929,8 +3131,8 @@ static void draw_ui(SkCanvas *c, float W, float H) {
         last_drawn = r;
         if (row.divider) {
             SkPaint lp;
-            lp.setColor(SkColorSetARGB(46, 255, 255, 255));
-            c->drawRect(SkRect::MakeXYWH(px + 32.0f, y + rh / 2.0f, panel_w - 64.0f, 1.0f), lp);
+            lp.setColor(SkColorSetARGB(78, 255, 255, 255));
+            c->drawRect(SkRect::MakeXYWH(px + 32.0f, y + rh / 2.0f, panel_w - 64.0f, 1.2f), lp);
             y += rh;
             continue;
         }
@@ -3024,6 +3226,24 @@ static void draw_ui(SkCanvas *c, float W, float H) {
                                  SkColorSetARGB(190, 0x36, 0xe4, 0x52), 1.5f);
                 }
             }
+            if (res.top_shelf) {
+                g_top_slots.push_back(TopSlot{idx, cell_x + 4.0f, y + 2.0f, cell_w - 8.0f, rh - 6.0f});
+                if (g_ui.drag_active) {
+                    if (idx == g_ui.drag_idx) {
+                        fill_round(c, cell_x + 4.0f, y + 2.0f, cell_w - 8.0f, rh - 6.0f, 16.0f,
+                                   SkColorSetARGB(34, 0, 0, 0));
+                    }
+                    if (idx == g_ui.drag_target_idx && idx != g_ui.drag_idx) {
+                        fill_round(c, cell_x + 4.0f, y + 2.0f, cell_w - 8.0f, rh - 6.0f, 16.0f,
+                                   SkColorSetARGB(46, 0x36, 0xe4, 0x52));
+                        SkPaint ip;
+                        ip.setAntiAlias(true);
+                        ip.setColor(COL_VERDE);
+                        float lx = g_ui.drag_insert_after ? (cell_x + cell_w - 5.0f) : (cell_x + 5.0f);
+                        c->drawRect(SkRect::MakeXYWH(lx, y + 8.0f, 3.0f, rh - 18.0f), ip);
+                    }
+                }
+            }
             const float icon_s = 68.0f;
             const float icon_x = cell_x + (cell_w - icon_s) / 2.0f;
             const float icon_y = y + 8.0f;
@@ -3088,6 +3308,23 @@ static void draw_ui(SkCanvas *c, float W, float H) {
     if (!g_ui.status.empty()) {
         draw_text(c, g_ui.status, px + panel_w / 2.0f, fy, 12.5f, g_ui.status_error ? COL_ROJO : COL_VERDE, 1,
                   panel_w - 48.0f);
+    }
+
+    // Fantasma del icono mientras se arrastra una app de la fila superior.
+    if (g_ui.drag_active && g_ui.drag_idx >= 0 && g_ui.drag_idx < static_cast<int>(g_ui.results.size())) {
+        const Result &dr = g_ui.results[static_cast<size_t>(g_ui.drag_idx)];
+        const float gs = 68.0f;
+        const float gx = g_ui.drag_x - gs / 2.0f;
+        const float gy = g_ui.drag_y - gs / 2.0f;
+        draw_squircle_tile(c, gx, gy + 2.0f, gs, SkColorSetARGB(90, 0, 0, 0), false);
+        if (!dr.icon_path.empty()) draw_icon_image(c, dr.icon_path, gx, gy, gs, 16.0f);
+        else draw_squircle_tile(c, gx, gy, gs, SkColorSetARGB(235, 246, 247, 250));
+        SkPaint gp;
+        gp.setAntiAlias(true);
+        gp.setStyle(SkPaint::kStroke_Style);
+        gp.setStrokeWidth(1.6f);
+        gp.setColor(SkColorSetARGB(210, 0x36, 0xe4, 0x52));
+        c->drawRRect(SkRRect::MakeRectXY(SkRect::MakeXYWH(gx, gy, gs, gs), 16.0f, 16.0f), gp);
     }
 
     // Menú contextual.
@@ -3387,6 +3624,7 @@ static int run_ui(bool foreground) {
                 SDL_GetCurrentRenderOutputSize(g_ren, &ow, &oh);
                 float scale = static_cast<float>(std::max(1, oh)) / 800.0f;
                 fill_hover(ev.motion.x / scale, ev.motion.y / scale);
+                drag_motion(ev.motion.x / scale, ev.motion.y / scale);
             } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
                 int ow = 0, oh = 0;
                 SDL_GetCurrentRenderOutputSize(g_ren, &ow, &oh);
@@ -3395,6 +3633,13 @@ static int run_ui(bool foreground) {
                     click_at(ev.button.x / scale, ev.button.y / scale);
                 } else if (ev.button.button == SDL_BUTTON_RIGHT) {
                     right_click_at(ev.button.x / scale, ev.button.y / scale);
+                }
+            } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+                int ow = 0, oh = 0;
+                SDL_GetCurrentRenderOutputSize(g_ren, &ow, &oh);
+                float scale = static_cast<float>(std::max(1, oh)) / 800.0f;
+                if (ev.button.button == SDL_BUTTON_LEFT) {
+                    mouse_up(ev.button.x / scale, ev.button.y / scale);
                 }
             } else if (ev.type == SDL_EVENT_MOUSE_WHEEL) {
                 if (g_ui.ctx_open) continue;
@@ -3484,6 +3729,7 @@ int main(int argc, char **argv) {
     }
     if (!open_web_id.empty()) {
         load_catalog();
+        load_history();
         return launch_web_by_id(open_web_id) ? 0 : 1;
     }
     if (daemon_mode) {
