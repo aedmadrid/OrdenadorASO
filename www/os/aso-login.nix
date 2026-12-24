@@ -11,21 +11,74 @@ let
     pkgs.openssl
     pkgs.avahi
     pkgs.coreutils
+    pkgs.networkmanager
+    pkgs.bluez
   ];
 
   greeterRuntime = lib.makeBinPath [
     pkgs.python3
     pkgs.qrencode
-    pkgs.google-chrome
-    pkgs.curl
     pkgs.coreutils
   ];
 
   aso-roaming = pkgs.writeScriptBin "aso-roaming" ''
     #!${pkgs.runtimeShell}
     export PATH=${roamingRuntime}
+    export ASO_LIBCRYPT="${pkgs.libxcrypt}/lib/libcrypt.so.2"
     exec ${pkgs.python3}/bin/python3 ${./aso-roaming.py} "$@"
   '';
+
+  aso-root-gui = pkgs.writeScriptBin "aso-root-gui" ''
+    #!${pkgs.bash}/bin/bash
+    export PATH=/run/current-system/sw/bin:/run/wrappers/bin
+    export HOME=/root USER=root LOGNAME=root
+    export XDG_RUNTIME_DIR="''${XDG_RUNTIME_DIR:-/run/user/0}"
+    mkdir -p "$XDG_RUNTIME_DIR"
+    chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
+    exec ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session
+  '';
+
+  aso-root-tty = pkgs.writeScriptBin "aso-root-tty" ''
+    #!${pkgs.bash}/bin/bash
+    export PATH=/run/current-system/sw/bin:/run/wrappers/bin
+    export HOME=/root USER=root LOGNAME=root
+    export TERM="''${TERM:-linux}"
+    exec ${pkgs.bashInteractive}/bin/bash --login
+  '';
+
+  # UI nativa del greeter: Skia (CPU) + SDL2. Las fuentes y la paleta son las
+  # de la AEDM (Schibsted Grotesk + Stick No Bills).
+  aso-greeter-ui = pkgs.stdenv.mkDerivation {
+    pname = "aso-greeter-ui";
+    version = "1.0.0";
+    src = ./assets/aso-greeter-ui.cpp;
+    dontUnpack = true;
+    nativeBuildInputs = [ pkgs.pkg-config ];
+    buildInputs = [
+      pkgs.skia
+      pkgs.SDL2
+      pkgs.SDL2.dev
+      pkgs.nlohmann_json
+    ];
+    env.PKG_CONFIG_PATH = "${pkgs.SDL2.dev}/lib/pkgconfig:${pkgs.skia}/lib/pkgconfig";
+    buildPhase = ''
+      runHook preBuild
+      mkdir -p build
+      c++ -std=c++20 -O2 -pthread -Wall -Wextra -Wno-unused-parameter \
+        -DASO_FONT_MAIN='"${./assets/fonts/SchibstedGrotesk-Variable.ttf}"' \
+        -DASO_FONT_TITLE='"${./assets/fonts/StickNoBills-Variable.ttf}"' \
+        -I${pkgs.nlohmann_json}/include \
+        "$src" -o build/aso-greeter-ui \
+        $(pkg-config --cflags --libs sdl2 skia)
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 build/aso-greeter-ui "$out/bin/aso-greeter-ui"
+      runHook postInstall
+    '';
+    meta.mainProgram = "aso-greeter-ui";
+  };
 
   aso-session = pkgs.writeScriptBin "aso-session" ''
     #!${pkgs.bash}/bin/bash
@@ -42,38 +95,31 @@ let
     #!${pkgs.runtimeShell}
     export PATH=${greeterRuntime}
     export ASO_SESSION_CMD="${aso-session}/bin/aso-session"
+    export ASO_ROOT_GUI_CMD="${aso-root-gui}/bin/aso-root-gui"
+    export ASO_ROOT_TTY_CMD="${aso-root-tty}/bin/aso-root-tty"
+    export ASO_GREETER_SOCKET="/tmp/aso-greeter-$(id -u).sock"
+    rm -f "$ASO_GREETER_SOCKET"
     ${pkgs.python3}/bin/python3 ${./aso-greeter.py} &
     SERVER_PID=$!
-    CHROME_PID=""
+    UI_PID=""
     cleanup() {
+      if [ -n "$UI_PID" ]; then kill "$UI_PID" 2>/dev/null || true; fi
       kill "$SERVER_PID" 2>/dev/null || true
-      if [ -n "$CHROME_PID" ]; then
-        kill "$CHROME_PID" 2>/dev/null || true
-      fi
+      rm -f "$ASO_GREETER_SOCKET"
     }
     trap cleanup EXIT INT TERM
-    for _ in $(seq 1 150); do
-      if ${pkgs.curl}/bin/curl -fsS http://127.0.0.1:${toString 8788}/health >/dev/null 2>&1; then
-        break
-      fi
+    for _ in $(seq 1 100); do
+      [ -S "$ASO_GREETER_SOCKET" ] && break
+      sleep 0.05
+    done
+    ${aso-greeter-ui}/bin/aso-greeter-ui &
+    UI_PID=$!
+    # Cuando termina el backend (sesión lanzada) o el UI, salimos para que
+    # cage termine y greetd arranque la sesión.
+    while kill -0 "$SERVER_PID" 2>/dev/null && kill -0 "$UI_PID" 2>/dev/null; do
       sleep 0.2
     done
-    ${lib.getExe pkgs.google-chrome} \
-      --ozone-platform=wayland \
-      --kiosk \
-      --app=http://127.0.0.1:${toString 8788}/ \
-      --no-first-run \
-      --no-default-browser-check \
-      --disable-dev-shm-usage \
-      --password-store=basic \
-      --disable-features=Translate,MediaRouter &
-    CHROME_PID=$!
-    # El greeter Python termina al lanzar la sesión; entonces cerramos Chromium
-    # para que cage termine y greetd arranque Cutefish.
-    while kill -0 "$SERVER_PID" 2>/dev/null && kill -0 "$CHROME_PID" 2>/dev/null; do
-      sleep 0.5
-    done
-    kill "$SERVER_PID" "$CHROME_PID" 2>/dev/null || true
+    cleanup
     wait 2>/dev/null || true
   '';
 
@@ -96,5 +142,5 @@ let
   '';
 in
 {
-  inherit aso-roaming aso-greeter aso-session aso-update;
+  inherit aso-roaming aso-greeter aso-session aso-update aso-root-gui aso-root-tty aso-greeter-ui;
 }

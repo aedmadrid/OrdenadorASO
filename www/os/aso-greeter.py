@@ -1,48 +1,61 @@
 #!/usr/bin/env python3
-"""aso-greeter — pantalla de login de ASOLinux con QR de VerificASO.
+"""aso-greeter — backend de la pantalla de login de ASOLinux.
 
-Corre dentro de `cage` como usuario `greeter`. Sirve una página local a
-Chromium y habla con:
+Corre dentro de `cage` como usuario `greeter`. El UI nativo (Skia + SDL) se
+comunica con este proceso por un socket Unix local. Este backend habla con:
   - VerificASO: POST /api/desktop/qr/start y /api/desktop/qr/status
-  - aso-roaming: socket /run/aso-roaming/control.sock (preparar cuenta local)
+  - aso-roaming: socket /run/aso-roaming/control.sock (cuenta, red, BT, root)
   - greetd: IPC por $GREETD_SOCK para lanzar Cutefish Wayland
 """
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import secrets
 import socket
+import socketserver
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 VERIFICASO_URL = os.environ.get("ASO_VERIFICASO_URL", "https://verificaso.aedm.org.es").rstrip("/")
 CONTROL_SOCKET = os.environ.get("ASO_ROAMING_SOCKET", "/run/aso-roaming/control.sock")
 SESSION_CMD = os.environ.get("ASO_SESSION_CMD", "/run/current-system/sw/bin/aso-session")
-LISTEN_PORT = int(os.environ.get("ASO_GREETER_PORT", "8788"))
+ROOT_GUI_CMD = os.environ.get("ASO_ROOT_GUI_CMD", "/run/current-system/sw/bin/aso-root-gui")
+ROOT_TTY_CMD = os.environ.get("ASO_ROOT_TTY_CMD", "/run/current-system/sw/bin/aso-root-tty")
+UI_SOCKET = os.environ.get("ASO_GREETER_SOCKET") or os.path.join(
+    tempfile.gettempdir(), f"aso-greeter-{os.getuid()}.sock"
+)
 HOSTNAME = os.environ.get("ASO_GREETER_HOSTNAME") or socket.gethostname()
 
 LOCK = threading.RLock()
 STATE: dict[str, Any] = {
-    "session": None,  # {id, secret, qr_url, expires_at}
-    "qr_svg": "",
+    "phase": "starting",  # starting | waiting | starting_session | starting_session_error
+    "session": None,
+    "qr_matrix": [],
     "error": "",
     "approved_user": None,
-    "phase": "starting",  # starting | waiting | starting_session | starting_session_error
+    "net": {
+        "wifi": {"available": False, "connected": False, "ssid": "", "ethernet": False},
+        "bluetooth": {"available": False, "powered": False},
+    },
 }
+ROOT_TOKENS: dict[str, float] = {}
+ROOT_TOKEN_TTL = 180.0
 
 
 def log(msg: str) -> None:
     print(f"[aso-greeter] {msg}", flush=True)
 
 
-def control_request(req: dict[str, Any], timeout: float = 120) -> dict[str, Any]:
+def control_request(req: dict[str, Any], timeout: float = 30.0) -> dict[str, Any]:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
         sock.connect(CONTROL_SOCKET)
@@ -56,7 +69,7 @@ def control_request(req: dict[str, Any], timeout: float = 120) -> dict[str, Any]
     return json.loads(data.decode() or "{}")
 
 
-def verificado_request(path: str, payload: dict[str, Any] | None = None, timeout: float = 10) -> dict[str, Any]:
+def verificado_request(path: str, payload: dict[str, Any] | None = None, timeout: float = 8) -> dict[str, Any]:
     data = json.dumps(payload or {}).encode()
     req = urllib.request.Request(
         f"{VERIFICASO_URL}{path}",
@@ -68,45 +81,30 @@ def verificado_request(path: str, payload: dict[str, Any] | None = None, timeout
         return json.loads(resp.read().decode())
 
 
-def make_qr_svg(text: str) -> str:
+def make_qr_matrix(text: str) -> list[str]:
     res = subprocess.run(
-        ["qrencode", "-t", "SVG", "-s", "8", "-m", "4", "-o", "-", text],
+        ["qrencode", "-t", "ASCII", "-s", "1", "-m", "4", "-o", "-", text],
         text=True,
         capture_output=True,
         timeout=5,
     )
     if res.returncode != 0:
         raise RuntimeError(res.stderr.strip() or "qrencode falló")
-    return res.stdout
+    rows: list[str] = []
+    for line in res.stdout.splitlines():
+        if not line:
+            continue
+        # qrencode ASCII: 2 caracteres por módulo ("##" oscuro, "  " claro).
+        bits = []
+        for i in range(0, len(line), 2):
+            bits.append("1" if line[i : i + 2] == "##" else "0")
+        rows.append("".join(bits))
+    if not rows:
+        raise RuntimeError("qrencode no generó matriz")
+    return rows
 
 
-def start_session() -> None:
-    with LOCK:
-        try:
-            data = verificado_request("/api/desktop/qr/start", {"hostname": HOSTNAME}, timeout=12)
-            if not data.get("ok"):
-                raise RuntimeError("respuesta inválida")
-            url = str(data["qr_url"])
-            STATE["session"] = {
-                "id": str(data["id"]),
-                "secret": str(data["secret"]),
-                "qr_url": url,
-                "expires_at": str(data.get("expires_at", "")),
-                "device_label": str(data.get("device_label", "")),
-            }
-            STATE["qr_svg"] = make_qr_svg(url)
-            STATE["error"] = ""
-            STATE["approved_user"] = None
-            STATE["phase"] = "waiting"
-        except Exception as exc:
-            STATE["session"] = None
-            STATE["qr_svg"] = ""
-            STATE["error"] = "Sin conexión con VerificASO. Reintentando…"
-            STATE["phase"] = "starting"
-            log(f"no se pudo crear QR: {exc}")
-
-
-def greetd_ipc(req: dict[str, Any], sock_path: str, timeout: float = 20) -> dict[str, Any]:
+def greetd_ipc(req: dict[str, Any], sock_path: str, timeout: float = 20.0) -> dict[str, Any]:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
         sock.connect(sock_path)
@@ -128,31 +126,60 @@ def greetd_ipc(req: dict[str, Any], sock_path: str, timeout: float = 20) -> dict
         return json.loads(body.decode())
 
 
-def launch_desktop(local_user: str) -> None:
+def greetd_start(username: str, cmd: list[str], env: list[str], timeout: float = 20.0) -> None:
     sock_path = os.environ.get("GREETD_SOCK", "")
     if not sock_path:
         raise RuntimeError("GREETD_SOCK no definido")
-    resp = greetd_ipc({"type": "create_session", "username": local_user}, sock_path)
+    resp = greetd_ipc({"type": "create_session", "username": username}, sock_path, timeout=timeout)
     if resp.get("type") != "success":
         raise RuntimeError(f"create_session: {resp}")
     resp = greetd_ipc(
-        {
-            "type": "start_session",
-            "cmd": [SESSION_CMD],
-            "env": [
-                "PATH=/run/current-system/sw/bin:/run/wrappers/bin",
-                "LANG=es_ES.UTF-8",
-                "LANGUAGE=es_ES:es",
-                "LC_ALL=es_ES.UTF-8",
-                "XDG_SESSION_TYPE=wayland",
-                "XDG_CURRENT_DESKTOP=Cutefish",
-                "QT_QPA_PLATFORM=wayland",
-            ],
-        },
+        {"type": "start_session", "cmd": cmd, "env": env},
         sock_path,
+        timeout=timeout,
     )
     if resp.get("type") != "success":
         raise RuntimeError(f"start_session: {resp}")
+
+
+def launch_desktop(local_user: str) -> None:
+    greetd_start(
+        local_user,
+        [SESSION_CMD],
+        [
+            "PATH=/run/current-system/sw/bin:/run/wrappers/bin",
+            "LANG=es_ES.UTF-8",
+            "LANGUAGE=es_ES:es",
+            "LC_ALL=es_ES.UTF-8",
+            "XDG_SESSION_TYPE=wayland",
+            "XDG_CURRENT_DESKTOP=Cutefish",
+            "QT_QPA_PLATFORM=wayland",
+        ],
+    )
+
+
+def launch_root_session(mode: str) -> None:
+    if mode not in ("gui", "tty"):
+        raise RuntimeError("modo de sesión root inválido")
+    cmd = [ROOT_GUI_CMD if mode == "gui" else ROOT_TTY_CMD]
+    env = [
+        "PATH=/run/current-system/sw/bin:/run/wrappers/bin",
+        "LANG=es_ES.UTF-8",
+        "LANGUAGE=es_ES:es",
+        "LC_ALL=es_ES.UTF-8",
+        "HOME=/root",
+        "USER=root",
+        "LOGNAME=root",
+    ]
+    if mode == "gui":
+        env += [
+            "XDG_SESSION_TYPE=wayland",
+            "XDG_CURRENT_DESKTOP=Cutefish",
+            "QT_QPA_PLATFORM=wayland",
+        ]
+    else:
+        env += ["TERM=linux"]
+    greetd_start("root", cmd, env)
 
 
 def activate_user(user: dict[str, Any]) -> None:
@@ -168,173 +195,231 @@ def activate_user(user: dict[str, Any]) -> None:
             raise RuntimeError(f"Esta cuenta ya tiene una sesión abierta en {res.get('active_on', 'otro PC')}.")
         raise RuntimeError(f"No se pudo preparar la cuenta: {res.get('error', 'error')}")
     local_user = str(res["local_user"])
-    STATE["approved_user"] = {"name": full_name or username, "local_user": local_user}
-    STATE["phase"] = "starting_session"
+    with LOCK:
+        STATE["approved_user"] = {"name": full_name or username, "local_user": local_user}
+        STATE["phase"] = "starting_session"
+        STATE["error"] = ""
     try:
         launch_desktop(local_user)
     except Exception as exc:
-        STATE["phase"] = "starting_session_error"
-        STATE["error"] = f"No se pudo iniciar Cutefish: {exc}"
+        with LOCK:
+            STATE["phase"] = "starting_session_error"
+            STATE["error"] = f"No se pudo iniciar Cutefish: {exc}"
         log(str(exc))
         return
-    # greetd arranca la sesión cuando termina el greeter.
     log(f"sesión lanzada para {local_user} ({profile_id})")
-    threading.Timer(0.8, lambda: os._exit(0)).start()
+    threading.Timer(0.9, lambda: os._exit(0)).start()
 
 
-def poll() -> dict[str, Any]:
-    with LOCK:
-        if STATE["phase"] in ("starting_session", "starting_session_error"):
-            return public_state()
-        if STATE["phase"] == "starting" or not STATE["session"]:
-            start_session()
-            return public_state()
-        s = STATE["session"]
+def qr_worker() -> None:
+    """Hilo único que gestiona el ciclo de vida del QR sin bloquear el UI."""
+    while True:
+        with LOCK:
+            phase = STATE["phase"]
+            session = STATE["session"]
+        if phase in ("starting_session", "starting_session_error"):
+            time.sleep(0.5)
+            continue
+
+        if phase == "starting" or not session:
+            try:
+                data = verificado_request("/api/desktop/qr/start", {"hostname": HOSTNAME}, timeout=6)
+                if not data.get("ok"):
+                    raise RuntimeError("respuesta inválida")
+                url = str(data["qr_url"])
+                matrix = make_qr_matrix(url)
+                new_session = {
+                    "id": str(data["id"]),
+                    "secret": str(data["secret"]),
+                    "expires_at": str(data.get("expires_at", "")),
+                    "device_label": str(data.get("device_label", "")),
+                }
+                with LOCK:
+                    STATE["session"] = new_session
+                    STATE["qr_matrix"] = matrix
+                    STATE["error"] = ""
+                    STATE["approved_user"] = None
+                    STATE["phase"] = "waiting"
+                log("QR creado")
+            except Exception as exc:
+                with LOCK:
+                    STATE["session"] = None
+                    STATE["qr_matrix"] = []
+                    STATE["error"] = "Sin conexión. Reintentando…"
+                    STATE["phase"] = "starting"
+                log(f"no se pudo crear QR: {exc}")
+                time.sleep(2.5)
+            continue
+
         try:
             data = verificado_request(
                 "/api/desktop/qr/status",
-                {"id": s["id"], "secret": s["secret"]},
-                timeout=8,
+                {"id": session["id"], "secret": session["secret"]},
+                timeout=5,
             )
             status = data.get("status")
             if status == "approved" and data.get("user"):
                 user = data["user"]
-                STATE["phase"] = "starting_session"
-                STATE["approved_user"] = {
-                    "name": " ".join(x for x in (user.get("nombre"), user.get("apellido")) if x).strip() or user.get("username", ""),
-                }
+                full_name = " ".join(x for x in (user.get("nombre"), user.get("apellido")) if x).strip()
+                with LOCK:
+                    STATE["phase"] = "starting_session"
+                    STATE["approved_user"] = {"name": full_name or str(user.get("username", ""))}
+                    STATE["error"] = ""
                 try:
                     activate_user(user)
                 except Exception as exc:
-                    STATE["phase"] = "starting_session_error"
-                    STATE["error"] = str(exc)
-                return public_state()
+                    with LOCK:
+                        STATE["phase"] = "starting_session_error"
+                        STATE["error"] = str(exc)
+                continue
             if status in ("expired", "cancelled", "consumed", "unknown"):
-                start_session()
-                return public_state()
+                with LOCK:
+                    STATE["session"] = None
+                    STATE["qr_matrix"] = []
+                    STATE["phase"] = "starting"
+                continue
+            with LOCK:
+                if STATE["error"] and STATE["phase"] == "waiting":
+                    STATE["error"] = ""
         except Exception as exc:
-            STATE["error"] = "Comprobando conexión…"
+            with LOCK:
+                STATE["error"] = "Sin conexión. Reintentando…"
             log(f"poll error: {exc}")
-            return public_state()
-        return public_state()
+            time.sleep(1.5)
+            continue
+        time.sleep(1.0)
+
+
+def net_worker() -> None:
+    while True:
+        try:
+            res = control_request({"action": "network_status"}, timeout=5)
+            if res.get("ok"):
+                with LOCK:
+                    STATE["net"] = {
+                        "wifi": res.get("wifi", STATE["net"]["wifi"]),
+                        "bluetooth": res.get("bluetooth", STATE["net"]["bluetooth"]),
+                    }
+        except Exception:
+            pass
+        time.sleep(5.0)
 
 
 def public_state() -> dict[str, Any]:
     with LOCK:
-        session = STATE["session"]
         return {
+            "ok": True,
             "phase": STATE["phase"],
-            "qr_svg": STATE["qr_svg"],
-            "qr_url": session.get("qr_url") if session else None,
-            "device_label": session.get("device_label") if session else None,
+            "qr_matrix": STATE["qr_matrix"],
             "error": STATE["error"],
             "approved_user": STATE["approved_user"],
-            "expires_at": session.get("expires_at") if session else None,
+            "net": STATE["net"],
         }
 
 
-HTML = """<!doctype html>
-<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ASOLinux</title>
-<style>
-:root{color-scheme:light;--verde:#36e452;--negro:#111}
-*{box-sizing:border-box}
-html,body{margin:0;height:100%;background:#fff;color:var(--negro);font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
-body{display:flex;align-items:center;justify-content:center;padding:24px}
-.card{width:min(92vw,760px);text-align:center}
-h1{font-size:46px;font-weight:300;margin:0 0 8px;letter-spacing:-1px}
-h1 span{color:var(--verde)}
-p{margin:8px 0;font-size:18px;line-height:1.4}
-.qr{width:min(62vw,360px);max-height:52vh;margin:20px auto 14px;background:#fff;display:flex;align-items:center;justify-content:center}
-.qr svg{width:100%;height:auto;display:block}
-.status{color:#666;font-size:15px;min-height:22px}
-.error{color:#b00020;font-size:15px;min-height:20px}
-.url{font-family:ui-monospace,monospace;font-size:12px;color:#777;word-break:break-all}
-.done{font-size:26px;font-weight:600}
-.footer{position:fixed;bottom:18px;left:0;right:0;font-size:12px;color:#888}
-</style></head>
-<body><main class="card">
-<h1>ASO<span>Linux</span></h1>
-<p>Escanea el código con <strong>ASO.app</strong> y desliza para confirmar el acceso.</p>
-<div id="qr" class="qr"></div>
-<p id="status" class="status">Conectando con VerificASO…</p>
-<p id="error" class="error"></p>
-<p id="url" class="url"></p>
-<p class="footer">Cada persona usa su propia cuenta. Los datos se borran tras 30 días sin entrar.</p>
-</main>
-<script>
-const qr=document.getElementById('qr'), statusEl=document.getElementById('status'), errEl=document.getElementById('error'), urlEl=document.getElementById('url');
-let lastSvg='';
-async function tick(){
-  try{
-    const res=await fetch('/api/poll',{cache:'no-store'});
-    const s=await res.json();
-    if(s.phase==='starting_session'){
-      qr.innerHTML=''; urlEl.textContent='';
-      statusEl.innerHTML='<span class="done">Entrando como '+(s.approved_user?.name||'')+'…</span>';
-      errEl.textContent='';
-      clearInterval(timer);
-      return;
-    }
-    if(s.phase==='starting_session_error'){
-      statusEl.textContent=''; errEl.textContent=s.error||'Error al iniciar sesión';
-      return;
-    }
-    if(s.qr_svg && s.qr_svg!==lastSvg){ qr.innerHTML=s.qr_svg; lastSvg=s.qr_svg; }
-    if(s.error){ errEl.textContent=s.error; } else { errEl.textContent=''; }
-    if(s.phase==='waiting'){ statusEl.textContent='Esperando confirmación en ASO.app…'; urlEl.textContent=s.qr_url||''; }
-    else { statusEl.textContent='Conectando con VerificASO…'; urlEl.textContent=''; }
-  }catch(e){
-    statusEl.textContent='Sin conexión con el servicio de login…';
-  }
-}
-tick();
-const timer=setInterval(tick,2000);
-</script></body></html>"""
+def handle_ui_request(req: dict[str, Any]) -> dict[str, Any]:
+    cmd = req.get("cmd")
+    if cmd == "state":
+        return public_state()
+
+    if cmd == "wifi_scan":
+        return control_request({"action": "wifi_scan"}, timeout=35)
+
+    if cmd == "wifi_connect":
+        ssid = str(req.get("ssid", "")).strip()
+        password = str(req.get("password", ""))
+        if not ssid:
+            return {"ok": False, "error": "SSID vacío"}
+        log(f"conectando Wi-Fi: {ssid}")
+        res = control_request(
+            {"action": "wifi_connect", "ssid": ssid, "password": password},
+            timeout=75,
+        )
+        if res.get("ok"):
+            log(f"Wi-Fi conectado: {ssid}")
+        return res
+
+    if cmd == "bt_scan":
+        return control_request({"action": "bt_scan"}, timeout=35)
+
+    if cmd == "bt_pair":
+        mac = str(req.get("mac", "")).strip()
+        if not mac:
+            return {"ok": False, "error": "Dispositivo vacío"}
+        return control_request({"action": "bt_pair", "mac": mac}, timeout=45)
+
+    if cmd == "root_auth":
+        password = str(req.get("password", ""))
+        res = control_request({"action": "root_auth", "password": password}, timeout=10)
+        if not res.get("ok"):
+            return {"ok": False, "error": str(res.get("error") or "Contraseña incorrecta")}
+        token = secrets.token_urlsafe(24)
+        now = time.monotonic()
+        with LOCK:
+            for k in [k for k, ts in ROOT_TOKENS.items() if now - ts > ROOT_TOKEN_TTL]:
+                ROOT_TOKENS.pop(k, None)
+            ROOT_TOKENS[token] = now
+        log("contraseña root correcta")
+        return {"ok": True, "token": token}
+
+    if cmd == "root_start":
+        token = str(req.get("token", ""))
+        mode = str(req.get("mode", ""))
+        now = time.monotonic()
+        valid = False
+        with LOCK:
+            ts = ROOT_TOKENS.pop(token, None)
+            valid = ts is not None and (now - ts) <= ROOT_TOKEN_TTL
+        if not valid:
+            return {"ok": False, "error": "Sesión de emergencia caducada"}
+        try:
+            launch_root_session(mode)
+        except Exception as exc:
+            log(f"root session error: {exc}")
+            return {"ok": False, "error": str(exc)}
+        log(f"sesión root lanzada: {mode}")
+        threading.Timer(0.9, lambda: os._exit(0)).start()
+        return {"ok": True}
+
+    return {"ok": False, "error": "comando desconocido"}
 
 
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, fmt: str, *args: Any) -> None:
-        return
+class UIHandler(socketserver.StreamRequestHandler):
+    def handle(self) -> None:
+        try:
+            raw = self.rfile.readline(1024 * 1024)
+            req = json.loads(raw.decode() or "{}")
+            res = handle_ui_request(req)
+        except Exception as exc:
+            res = {"ok": False, "error": str(exc)}
+        try:
+            self.wfile.write(json.dumps(res, ensure_ascii=False).encode() + b"\n")
+        except Exception:
+            pass
 
-    def do_GET(self) -> None:  # noqa: N802
-        if self.path in ("/", "/index.html"):
-            body = HTML.encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(body)
-            return
-        if self.path == "/health":
-            body = b"ok"
-            self.send_response(200)
-            self.send_header("Content-Length", "2")
-            self.end_headers()
-            self.wfile.write(body)
-            return
-        if self.path == "/api/poll":
-            self._json(poll())
-            return
-        self.send_error(404)
 
-    def _json(self, data: dict[str, Any]) -> None:
-        raw = json.dumps(data, ensure_ascii=False).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(raw)
+class UIServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
 
 
 def main() -> None:
-    threading.Thread(target=start_session, daemon=True).start()
-    httpd = ThreadingHTTPServer(("127.0.0.1", LISTEN_PORT), Handler)
-    httpd.daemon_threads = True
-    log(f"greeter en http://127.0.0.1:{LISTEN_PORT}")
-    httpd.serve_forever()
+    try:
+        os.unlink(UI_SOCKET)
+    except FileNotFoundError:
+        pass
+    server = UIServer(UI_SOCKET, UIHandler)
+    os.chmod(UI_SOCKET, 0o600)
+    threading.Thread(target=qr_worker, daemon=True).start()
+    threading.Thread(target=net_worker, daemon=True).start()
+    log(f"backend listo en {UI_SOCKET}")
+    try:
+        server.serve_forever()
+    finally:
+        try:
+            os.unlink(UI_SOCKET)
+        except FileNotFoundError:
+            pass
 
 
 if __name__ == "__main__":

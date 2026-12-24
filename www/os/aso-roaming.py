@@ -14,12 +14,14 @@ persona) y al cerrar sesión se vuelve a cifrar y se borran home y usuario.
 """
 from __future__ import annotations
 
+import ctypes
 import grp
 import hashlib
 import hmac
 import json
 import os
 import pwd
+import re
 import shutil
 import socket
 import socketserver
@@ -783,6 +785,271 @@ class PeerHandler(BaseHTTPRequestHandler):
         self._json({"error": "no_encontrado"}, 404)
 
 
+# ── Red, Bluetooth y acceso de emergencia ────────────────────────────────────
+
+ROOT_AUTH_LOCK = threading.Lock()
+ROOT_AUTH_STATE: dict[str, Any] = {"fails": [], "blocked_until": 0.0}
+
+
+def _strip_ansi(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
+
+
+def _run_cmd(args: list[str], timeout: float = 20.0, input_text: str | None = None) -> tuple[int, str]:
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    try:
+        proc = subprocess.run(
+            args,
+            input=input_text,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            env=env,
+        )
+        return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+    except Exception as exc:  # noqa: BLE001
+        return 1, str(exc)
+
+
+def _nmcli_split(line: str) -> list[str]:
+    fields: list[str] = []
+    cur: list[str] = []
+    escaped = False
+    for ch in line:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == ":":
+            fields.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    fields.append("".join(cur))
+    return fields
+
+
+def wifi_overview() -> dict[str, Any]:
+    wifi: dict[str, Any] = {"available": False, "connected": False, "ssid": "", "ethernet": False}
+    rc, out = _run_cmd(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device"], timeout=6)
+    if rc == 0:
+        for line in out.splitlines():
+            parts = _nmcli_split(line)
+            if len(parts) < 3:
+                continue
+            _dev, typ, state = parts[0], parts[1], parts[2]
+            if typ == "wifi":
+                wifi["available"] = True
+                if state.startswith("connected"):
+                    wifi["connected"] = True
+            elif typ == "ethernet" and state.startswith("connected"):
+                wifi["ethernet"] = True
+    if wifi["available"]:
+        rc2, out2 = _run_cmd(["nmcli", "-t", "-f", "ACTIVE,SSID", "device", "wifi"], timeout=6)
+        if rc2 == 0:
+            for line in out2.splitlines():
+                parts = _nmcli_split(line)
+                if len(parts) >= 2 and parts[0].lower().startswith("yes") and parts[1]:
+                    wifi["ssid"] = parts[1]
+                    wifi["connected"] = True
+                    break
+    return wifi
+
+
+def bt_overview() -> dict[str, Any]:
+    info: dict[str, Any] = {"available": False, "powered": False}
+    rc, out = _run_cmd(["bluetoothctl", "show"], timeout=5)
+    text = _strip_ansi(out)
+    if rc == 0 and "Controller" in text:
+        info["available"] = True
+        info["powered"] = "Powered: yes" in text
+    return info
+
+
+def network_status() -> dict[str, Any]:
+    return {"ok": True, "wifi": wifi_overview(), "bluetooth": bt_overview()}
+
+
+def wifi_scan() -> dict[str, Any]:
+    wifi = wifi_overview()
+    if not wifi["available"]:
+        return {"ok": False, "error": "No se encontró adaptador Wi-Fi", "networks": []}
+    _run_cmd(["nmcli", "device", "wifi", "rescan"], timeout=8)
+    rc, out = _run_cmd(
+        ["nmcli", "-t", "-f", "SSID,SIGNAL,SECURITY", "device", "wifi", "list", "--rescan", "yes"],
+        timeout=30,
+    )
+    if rc != 0:
+        msg = out.strip().splitlines()[-1] if out.strip() else "No se pudieron escanear redes"
+        return {"ok": False, "error": msg, "networks": []}
+    active_ssid = wifi_overview().get("ssid", "")
+    seen: dict[str, dict[str, Any]] = {}
+    for line in out.splitlines():
+        parts = _nmcli_split(line)
+        if len(parts) < 3:
+            continue
+        ssid, signal_s, security = parts[0], parts[1], parts[2]
+        if not ssid:
+            continue
+        try:
+            signal = int(signal_s)
+        except ValueError:
+            signal = 0
+        entry = {
+            "ssid": ssid,
+            "signal": signal,
+            "security": security or "",
+            "connected": ssid == active_ssid,
+        }
+        old = seen.get(ssid)
+        if old is None or signal > int(old["signal"]):
+            seen[ssid] = entry
+    networks = sorted(
+        seen.values(),
+        key=lambda n: (0 if n["connected"] else 1, -int(n["signal"]), str(n["ssid"]).lower()),
+    )
+    return {"ok": True, "networks": networks}
+
+
+def wifi_connect(ssid: str, password: str) -> dict[str, Any]:
+    ssid = ssid.strip()
+    if not ssid:
+        return {"ok": False, "error": "SSID vacío"}
+    args = ["nmcli", "--wait", "50", "device", "wifi", "connect", ssid]
+    if password:
+        args += ["password", password]
+    rc, out = _run_cmd(args, timeout=70)
+    if rc != 0:
+        lines = [ln.strip() for ln in _strip_ansi(out).splitlines() if ln.strip()]
+        msg = lines[-1] if lines else "No se pudo conectar"
+        msg = re.sub(r"^Error:\s*", "", msg)
+        return {"ok": False, "error": msg[:220]}
+    return {"ok": True}
+
+
+def bt_scan() -> dict[str, Any]:
+    info = bt_overview()
+    if not info["available"]:
+        return {"ok": False, "error": "No se encontró adaptador Bluetooth", "devices": []}
+    _run_cmd(["bluetoothctl", "power", "on"], timeout=8)
+    devices: dict[str, str] = {}
+
+    def _collect(text: str) -> None:
+        for line in _strip_ansi(text).splitlines():
+            m = re.search(r"Device\s+([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})\s*(.*)$", line)
+            if m:
+                mac = m.group(1).upper()
+                name = m.group(2).strip()
+                if name:
+                    devices[mac] = name
+
+    _rc, known = _run_cmd(["bluetoothctl", "devices"], timeout=8)
+    _collect(known)
+    rc, scanned = _run_cmd(["bluetoothctl", "--timeout", "7", "scan", "on"], timeout=16)
+    _collect(scanned)
+    if rc != 0 and not devices:
+        return {"ok": False, "error": "No se pudo escanear Bluetooth", "devices": []}
+    result = [{"mac": mac, "name": name} for mac, name in devices.items()]
+    result.sort(key=lambda d: d["name"].lower())
+    return {"ok": True, "devices": result}
+
+
+def bt_pair(mac: str) -> dict[str, Any]:
+    mac = mac.strip().upper()
+    if not re.fullmatch(r"[0-9A-F]{2}(?::[0-9A-F]{2}){5}", mac):
+        return {"ok": False, "error": "Dirección Bluetooth inválida"}
+    info = bt_overview()
+    if not info["available"]:
+        return {"ok": False, "error": "No se encontró adaptador Bluetooth"}
+    script = (
+        "power on\n"
+        "agent NoInputNoOutput\n"
+        "default-agent\n"
+        f"pair {mac}\n"
+        f"trust {mac}\n"
+        f"connect {mac}\n"
+        "quit\n"
+    )
+    rc, out = _run_cmd(["bluetoothctl"], timeout=45, input_text=script)
+    text = _strip_ansi(out)
+    ok = any(
+        token in text
+        for token in (
+            "Pairing successful",
+            "AlreadyExists",
+            "Connection successful",
+            "Connected: yes",
+        )
+    )
+    if not ok and rc == 0 and "Failed" not in text and "not available" not in text:
+        ok = True
+    if not ok:
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        err = next((ln for ln in lines if "Failed" in ln or "not available" in ln), None)
+        return {"ok": False, "error": (err or "No se pudo emparejar")[:200]}
+    return {"ok": True}
+
+
+def verify_root_password(password: str) -> bool:
+    stored = ""
+    try:
+        with open("/etc/shadow", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.rstrip("\n").split(":")
+                if parts and parts[0] == "root":
+                    stored = parts[1] if len(parts) > 1 else ""
+                    break
+    except OSError:
+        return False
+    if not stored or stored[0] in ("!", "*", "x"):
+        return False
+    candidates = []
+    libenv = os.environ.get("ASO_LIBCRYPT", "")
+    if libenv:
+        candidates.append(libenv)
+    candidates.extend(["libcrypt.so.2", "libcrypt.so.1"])
+    for cand in candidates:
+        try:
+            lib = ctypes.CDLL(cand)
+            lib.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+            lib.crypt.restype = ctypes.c_char_p
+            result = lib.crypt(password.encode("utf-8"), stored.encode("utf-8"))
+            if result is not None and hmac.compare_digest(result.decode("utf-8", "replace"), stored):
+                return True
+            return False
+        except OSError:
+            continue
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
+def root_auth(password: str) -> dict[str, Any]:
+    now = time.monotonic()
+    with ROOT_AUTH_LOCK:
+        if now < ROOT_AUTH_STATE["blocked_until"]:
+            return {"ok": False, "error": "Demasiados intentos. Espera un momento."}
+        fails = [t for t in ROOT_AUTH_STATE["fails"] if now - t < 300]
+        ROOT_AUTH_STATE["fails"] = fails
+    ok = verify_root_password(password)
+    with ROOT_AUTH_LOCK:
+        if ok:
+            ROOT_AUTH_STATE["fails"] = []
+            ROOT_AUTH_STATE["blocked_until"] = 0.0
+            log("acceso de emergencia root autenticado")
+            return {"ok": True}
+        fails = [t for t in ROOT_AUTH_STATE["fails"] if now - t < 300]
+        fails.append(now)
+        ROOT_AUTH_STATE["fails"] = fails
+        if len(fails) >= 5:
+            ROOT_AUTH_STATE["blocked_until"] = now + 60
+            log("bloqueo temporal de acceso root por intentos fallidos")
+        return {"ok": False, "error": "Contraseña incorrecta"}
+
+
 # ── Sockets locales ──────────────────────────────────────────────────────────
 
 class ControlHandler(socketserver.StreamRequestHandler):
@@ -813,9 +1080,24 @@ class ControlHandler(socketserver.StreamRequestHandler):
                         for m in list_meta()
                     ],
                 }
+        elif action == "network_status":
+            res = network_status()
+        elif action == "wifi_scan":
+            res = wifi_scan()
+        elif action == "wifi_connect":
+            res = wifi_connect(str(req.get("ssid", "")), str(req.get("password", "")))
+        elif action == "bt_scan":
+            res = bt_scan()
+        elif action == "bt_pair":
+            res = bt_pair(str(req.get("mac", "")))
+        elif action == "root_auth":
+            res = root_auth(str(req.get("password", "")))
         else:
             res = {"ok": False, "error": "accion_desconocida"}
-        self.wfile.write(json.dumps(res, ensure_ascii=False).encode() + b"\n")
+        try:
+            self.wfile.write(json.dumps(res, ensure_ascii=False).encode() + b"\n")
+        except OSError:
+            pass
 
 
 class ControlServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):

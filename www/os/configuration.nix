@@ -137,14 +137,18 @@ in
   };
 
   nixpkgs.config.allowUnfree = true;
-  # Firmware y aceleración gráfica para hardware real (Wi-Fi, GPU Intel/AMD…).
-  hardware.enableRedistributableFirmware = true;
+  # Firmware y aceleración gráfica para hardware real (Wi-Fi Broadcom de Mac
+  # mini, Bluetooth, GPU Intel/AMD…).
+  hardware.enableAllFirmware = true;
+  hardware.bluetooth.enable = true;
+  hardware.bluetooth.powerOnBoot = true;
   hardware.graphics.enable = true;
   hardware.cpu.intel.updateMicrocode = true;
   hardware.cpu.amd.updateMicrocode = true;
   environment.systemPackages = with pkgs; [
     curl
     vim
+    bluez
     google-chrome
     notion-electron
     apps.affinity-studio
@@ -182,6 +186,7 @@ in
     "d /etc/aso-roaming 0700 root root -"
     "d /run/aso-roaming 0755 root root -"
     "d /var/lib/greeter 0700 greeter greeter -"
+    "d /etc/NetworkManager/system-connections 0700 root root -"
   ];
 
   # Demonio de cuentas locales + roaming P2P.
