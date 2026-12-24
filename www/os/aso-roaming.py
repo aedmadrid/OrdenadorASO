@@ -936,19 +936,23 @@ def bt_scan() -> dict[str, Any]:
         return {"ok": False, "error": "No se encontró adaptador Bluetooth", "devices": []}
     _run_cmd(["bluetoothctl", "power", "on"], timeout=8)
     devices: dict[str, str] = {}
+    mac_re = re.compile(r"^[0-9A-Fa-f]{2}(?:[-:][0-9A-Fa-f]{2}){5}$")
 
     def _collect(text: str) -> None:
         for line in _strip_ansi(text).splitlines():
             m = re.search(r"Device\s+([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})\s*(.*)$", line)
-            if m:
-                mac = m.group(1).upper()
-                name = m.group(2).strip()
-                if name:
-                    devices[mac] = name
+            if not m:
+                continue
+            mac = m.group(1).upper()
+            name = m.group(2).strip()
+            if not name or name.lower() == "device":
+                continue
+            # Descartar dispositivos sin nombre real (BlueZ a veces usa la MAC).
+            if mac_re.match(name) or name.upper().replace("-", ":") == mac:
+                continue
+            devices[mac] = name
 
-    _rc, known = _run_cmd(["bluetoothctl", "devices"], timeout=8)
-    _collect(known)
-    rc, scanned = _run_cmd(["bluetoothctl", "--timeout", "7", "scan", "on"], timeout=16)
+    rc, scanned = _run_cmd(["bluetoothctl", "--timeout", "9", "scan", "on"], timeout=18)
     _collect(scanned)
     if rc != 0 and not devices:
         return {"ok": False, "error": "No se pudo escanear Bluetooth", "devices": []}

@@ -130,6 +130,7 @@ struct UI {
     bool wifi_scanning = false;
     bool bt_scanning = false;
     bool bt_scanned = false;
+    bool bt_pairing = false;
     bool bt_busy = false;
     std::string wifi_error;
     std::string bt_error;
@@ -427,19 +428,18 @@ static void rebuild_rows() {
     u.rows.push_back(PanelRow{ROW_HEADER, -1, "Bluetooth", ""});
     if (!u.net.bt_available) {
         u.rows.push_back(PanelRow{ROW_NOTE, -1, "No se encontró adaptador Bluetooth", ""});
+    } else if (!u.bt_pairing) {
+        u.rows.push_back(PanelRow{ROW_BT_SCAN, -1, "Emparejar dispositivo Bluetooth", ""});
     } else {
         if (u.bt_scanning) {
-            u.rows.push_back(PanelRow{ROW_NOTE, -1, "Buscando dispositivos…", ""});
+            u.rows.push_back(PanelRow{ROW_NOTE, -1, "Buscando dispositivos en emparejamiento…", ""});
         }
         for (size_t i = 0; i < u.bt_devices.size(); ++i) {
             const auto &d = u.bt_devices[i];
             u.rows.push_back(PanelRow{ROW_BT_DEV, static_cast<int>(i), d.name, d.mac});
         }
         if (!u.bt_scanning) {
-            u.rows.push_back(PanelRow{ROW_BT_SCAN, -1,
-                                      u.bt_scanned ? "Buscar de nuevo dispositivos Bluetooth"
-                                                   : "Buscar ratón o dispositivo Bluetooth",
-                                      ""});
+            u.rows.push_back(PanelRow{ROW_BT_SCAN, -1, "Buscar de nuevo", ""});
         }
         if (u.bt_scanned && u.bt_devices.empty() && !u.bt_scanning) {
             u.rows.push_back(PanelRow{ROW_NOTE, -1, "Sin dispositivos encontrados", ""});
@@ -512,8 +512,10 @@ static void start_wifi_scan() {
 
 static void start_bt_scan() {
     auto &u = g_ui;
+    u.bt_pairing = true;
     u.bt_scanning = true;
     u.bt_scanned = true;
+    u.bt_devices.clear();
     u.bt_error.clear();
     u.panel_message.clear();
     rebuild_rows();
@@ -607,6 +609,11 @@ static void open_wifi_panel() {
     u.panel_message_kind.clear();
     u.wifi_error.clear();
     u.bt_error.clear();
+    u.bt_pairing = false;
+    u.bt_scanning = false;
+    u.bt_scanned = false;
+    u.bt_busy = false;
+    u.bt_devices.clear();
     u.wifi_scanning = true;
     rebuild_rows();
     start_wifi_scan();
@@ -614,6 +621,10 @@ static void open_wifi_panel() {
 
 static void close_wifi_panel() {
     g_ui.mode = Mode::MAIN;
+    g_ui.bt_pairing = false;
+    g_ui.bt_devices.clear();
+    g_ui.bt_scanned = false;
+    g_ui.bt_scanning = false;
 }
 
 static void open_root_password() {
@@ -843,6 +854,7 @@ static void handle_key(SDL_Keycode sym, bool ctrl, bool alt, bool meta) {
             activate_panel_row(u.panel_sel);
         } else if (sym == SDLK_r) {
             start_wifi_scan();
+            if (u.net.bt_available) start_bt_scan();
         } else if (sym == SDLK_b) {
             if (u.net.bt_available) start_bt_scan();
         }

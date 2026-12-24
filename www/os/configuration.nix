@@ -137,12 +137,19 @@ in
   };
 
   nixpkgs.config.allowUnfree = true;
+  # Broadcom BCM4360 (Wi-Fi 802.11ac del Mac mini 2014 / Macmini7,1) solo lo
+  # soporta el driver propietario broadcom-sta (wl), marcado como inseguro en
+  # nixpkgs por vulnerabilidades conocidas del driver. Lo permitimos solo a él.
+  nixpkgs.config.allowInsecurePredicate = pkg: (pkg.pname or pkg.name or "") == "broadcom-sta";
   # Firmware y aceleración gráfica para hardware real (Wi-Fi Broadcom de Mac
   # mini, Bluetooth, GPU Intel/AMD…).
   hardware.enableAllFirmware = true;
   hardware.bluetooth.enable = true;
   hardware.bluetooth.powerOnBoot = true;
   hardware.graphics.enable = true;
+  boot.kernelModules = [ "wl" ];
+  boot.extraModulePackages = [ config.boot.kernelPackages.broadcom_sta ];
+  boot.blacklistedKernelModules = [ "b43" "b43legacy" "bcma" "ssb" "brcmsmac" "brcmfmac" ];
   hardware.cpu.intel.updateMicrocode = true;
   hardware.cpu.amd.updateMicrocode = true;
   environment.systemPackages = with pkgs; [
