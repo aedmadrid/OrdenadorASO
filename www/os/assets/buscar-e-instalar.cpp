@@ -10,7 +10,9 @@
 // Permanece residente en segundo plano escuchando en /tmp/aso-buscar-<uid>.sock
 // (lo abre/cierra Win/Cmd+Espacio a través de aso-hotkey).
 
-#include <SDL.h>
+#include <SDL3/SDL.h>
+#include <wayland-client.h>
+#include "cutefish-surface-blur-client-protocol.h"
 
 #include <fontconfig/fontconfig.h>
 #include <cairo.h>
@@ -58,7 +60,11 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <fcntl.h>
+#include <linux/memfd.h>
+#include <sys/mman.h>
 #include <sys/poll.h>
+#include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -241,13 +247,39 @@ static std::atomic<int> g_files_version{1};
 static int g_seen_files_version = 1;
 static std::chrono::steady_clock::time_point g_files_scanned_at{};
 
-static std::map<std::string, sk_sp<SkImage>> g_icon_cache;
+struct CachedIcon {
+    sk_sp<SkImage> img;
+    float coverage = 1.0f;
+};
+static std::map<std::string, CachedIcon> g_icon_cache;
 static std::map<std::string, std::string> g_icon_path_cache;
 static std::vector<Hit> g_hits;
 static int g_grid_cols = 7;
 static int g_grid_total_rows = 1;
-static std::string g_bg_path;
-static sk_sp<SkImage> g_bg_image;
+static wl_display *g_wl_display = nullptr;
+static wl_surface *g_wl_surface = nullptr;
+static wl_event_queue *g_wl_queue = nullptr;
+static cutefish_surface_blur_v1 *g_cf_blur = nullptr;
+static wl_compositor *g_wl_compositor = nullptr;
+static wl_subcompositor *g_wl_subcompositor = nullptr;
+static wl_shm *g_wl_shm = nullptr;
+static wl_surface *g_search_surface = nullptr;
+static wl_subsurface *g_search_subsurface = nullptr;
+static bool g_glass_active = false;
+
+struct SearchShmBuffer {
+    wl_buffer *buffer = nullptr;
+    void *data = nullptr;
+    size_t size = 0;
+    int width = 0;
+    int height = 0;
+    int scale = 1;
+    bool busy = false;
+};
+static SearchShmBuffer g_search_bufs[2];
+static int g_search_buf_next = 0;
+
+static void destroy_search_surface();
 
 static void mark_dirty() { g_dirty.store(true); }
 
@@ -438,32 +470,117 @@ static sk_sp<SkImage> load_svg_image(const std::string &path, int size) {
     return result;
 }
 
-static sk_sp<SkImage> load_icon_image(const std::string &path) {
-    if (path.empty()) return nullptr;
-    auto it = g_icon_cache.find(path);
-    if (it != g_icon_cache.end()) return it->second;
-    sk_sp<SkImage> img;
-    std::string lower = lower_str(path);
-    if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".svg") == 0) {
-        img = load_svg_image(path, 192);
-    } else {
-        sk_sp<SkData> data = SkData::MakeFromFileName(path.c_str());
-        if (data) img = SkImages::DeferredFromEncodedData(data);
+static float image_alpha_coverage(const sk_sp<SkImage> &img) {
+    if (!img) return 0.0f;
+    int w = img->width();
+    int h = img->height();
+    if (w <= 0 || h <= 0) return 0.0f;
+    std::vector<uint32_t> pixels(static_cast<size_t>(w) * h);
+    SkImageInfo info = SkImageInfo::Make(w, h, kBGRA_8888_SkColorType, kPremul_SkAlphaType);
+    if (!img->readPixels(info, pixels.data(), static_cast<size_t>(w) * 4, 0, 0)) return 1.0f;
+    size_t opaque = 0;
+    for (uint32_t p : pixels) {
+        if (((p >> 24) & 0xff) > 16) ++opaque;
     }
-    g_icon_cache[path] = img;
-    return img;
+    return static_cast<float>(opaque) / static_cast<float>(pixels.size());
 }
 
-static void draw_icon_image(SkCanvas *c, const std::string &path, float x, float y, float size, float radius) {
-    auto img = load_icon_image(path);
-    if (!img) return;
+static const CachedIcon *load_icon_image(const std::string &path) {
+    if (path.empty()) return nullptr;
+    auto it = g_icon_cache.find(path);
+    if (it != g_icon_cache.end()) return &it->second;
+    CachedIcon entry;
+    std::string lower = lower_str(path);
+    if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".svg") == 0) {
+        entry.img = load_svg_image(path, 192);
+    } else {
+        sk_sp<SkData> data = SkData::MakeFromFileName(path.c_str());
+        if (data) entry.img = SkImages::DeferredFromEncodedData(data);
+    }
+    entry.coverage = image_alpha_coverage(entry.img);
+    auto inserted = g_icon_cache.emplace(path, std::move(entry));
+    return &inserted.first->second;
+}
+
+static SkPath make_squircle_path(float size, float n = 5.0f) {
+    SkPathBuilder pb;
+    const int segments = 96;
+    const float a = size / 2.0f;
+    const float exponent = 2.0f / n;
+    for (int i = 0; i < segments; ++i) {
+        const float t = 2.0f * 3.14159265358979323846f * static_cast<float>(i) / static_cast<float>(segments);
+        const float ct = std::cos(t);
+        const float st = std::sin(t);
+        const float x = a * (ct >= 0.0f ? 1.0f : -1.0f) * std::pow(std::fabs(ct), exponent);
+        const float y = a * (st >= 0.0f ? 1.0f : -1.0f) * std::pow(std::fabs(st), exponent);
+        if (i == 0) pb.moveTo(a + x, a + y);
+        else pb.lineTo(a + x, a + y);
+    }
+    pb.close();
+    return pb.detach();
+}
+
+static const SkPath &squircle_path(float size) {
+    static const SkPath path68 = make_squircle_path(68.0f);
+    if (std::fabs(size - 68.0f) < 0.01f) return path68;
+    static std::map<int, SkPath> cache;
+    int key = static_cast<int>(std::lround(size));
+    auto it = cache.find(key);
+    if (it == cache.end()) it = cache.emplace(key, make_squircle_path(size)).first;
+    return it->second;
+}
+
+static void draw_squircle_tile(SkCanvas *c, float x, float y, float size, SkColor color, bool shadow = true) {
+    const SkPath &sq = squircle_path(size);
     c->save();
-    c->clipRRect(SkRRect::MakeRectXY(SkRect::MakeXYWH(x, y, size, size), radius, radius), true);
+    c->translate(x, y);
+    if (shadow) {
+        SkPaint sh;
+        sh.setAntiAlias(true);
+        sh.setColor(SkColorSetARGB(42, 0, 0, 0));
+        c->save();
+        c->translate(0.0f, 2.0f);
+        c->drawPath(sq, sh);
+        c->restore();
+    }
+    SkPaint tile;
+    tile.setAntiAlias(true);
+    tile.setColor(color);
+    c->drawPath(sq, tile);
+    c->restore();
+}
+
+static bool draw_icon_image(SkCanvas *c, const std::string &path, float x, float y, float size, float radius) {
+    (void)radius;
+    const CachedIcon *icon = load_icon_image(path);
+    if (!icon || !icon->img) return false;
+    // Iconos con fondo transparente (ArtCraft, visores…) van sobre una placa
+    // blanca en squircle; los de Cutefish ya traen su propia placa.
+    if (icon->coverage < 0.65f) {
+        draw_squircle_tile(c, x, y, size, SkColorSetARGB(242, 246, 247, 250));
+    }
+    const bool catalog = path.find("/aso-buscar/icons/") != std::string::npos ||
+                         path.find("/buscar-icons/") != std::string::npos;
+    float draw_size = size;
+    float ox = x;
+    float oy = y;
+    if (catalog) {
+        // Los iconos de App Store llenan todo el cuadrado; se reducen al
+        // tamaño de la placa de los iconos de Cutefish (60.882/64).
+        draw_size = size * (60.882f / 64.0f);
+        ox = x + (size - draw_size) / 2.0f;
+        oy = y + (size - draw_size) / 2.0f;
+    }
+    const SkPath &sq = squircle_path(draw_size);
+    c->save();
+    c->translate(ox, oy);
+    c->clipPath(sq, true);
     SkPaint p;
     p.setAntiAlias(true);
-    c->drawImageRect(img.get(), SkRect::MakeXYWH(x, y, size, size),
+    c->drawImageRect(icon->img.get(), SkRect::MakeWH(draw_size, draw_size),
                      SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kLinear), &p);
     c->restore();
+    return true;
 }
 
 static void draw_pie_progress(SkCanvas *c, float cx, float cy, float r, int pct) {
@@ -769,6 +886,8 @@ static void scan_desktop_dir(const fs::path &dir, std::vector<InstalledApp> &out
         std::string stem = entry.path().stem().string();
         if (stem.rfind("aso-web-", 0) == 0) continue;
         if (stem == "buscar-e-instalar") continue;
+        std::string low_stem = lower_str(stem);
+        if (low_stem == "vim" || low_stem == "gvim" || low_stem == "nvim" || low_stem == "neovim") continue;
         InstalledApp app = parse_desktop_file(entry.path());
         if (app.name.empty()) continue;
         if (flatpak_exports) {
@@ -1817,7 +1936,19 @@ static void execute_context_action(const Result &r, const std::string &action) {
 // ── Ventana / eventos ───────────────────────────────────────────────────────
 
 static void release_ui_resources() {
-    if (g_win) SDL_StopTextInput();
+    if (g_win) SDL_StopTextInput(g_win);
+    destroy_search_surface();
+    if (g_cf_blur) {
+        cutefish_surface_blur_v1_destroy(g_cf_blur);
+        g_cf_blur = nullptr;
+    }
+    if (g_wl_queue) {
+        wl_event_queue_destroy(g_wl_queue);
+        g_wl_queue = nullptr;
+    }
+    g_glass_active = false;
+    g_wl_surface = nullptr;
+    g_wl_display = nullptr;
     if (g_tex) { SDL_DestroyTexture(g_tex); g_tex = nullptr; g_tex_w = g_tex_h = 0; }
     if (g_ren) { SDL_DestroyRenderer(g_ren); g_ren = nullptr; }
     if (g_win) { SDL_DestroyWindow(g_win); g_win = nullptr; }
@@ -1828,11 +1959,6 @@ static void release_ui_resources() {
     g_pixels.clear();
     g_pixels.shrink_to_fit();
     g_icon_cache.clear();
-    g_bg_image.reset();
-    if (!g_bg_path.empty()) {
-        unlink(g_bg_path.c_str());
-        g_bg_path.clear();
-    }
     g_hits.clear();
     g_ui.results.clear();
     g_ui.results.shrink_to_fit();
@@ -1849,127 +1975,258 @@ static void launcher_hide() {
     if (!g_daemon_mode) g_quit.store(true);
 }
 
-static void box_blur_h(const std::vector<uint32_t> &src, std::vector<uint32_t> &dst, int w, int h, int r) {
-    const int window = 2 * r + 1;
-    for (int y = 0; y < h; ++y) {
-        long long sb = 0, sg = 0, sr = 0, sa = 0;
-        auto add = [&](int x) {
-            uint32_t p = src[static_cast<size_t>(y) * w + x];
-            sb += p & 0xff;
-            sg += (p >> 8) & 0xff;
-            sr += (p >> 16) & 0xff;
-            sa += (p >> 24) & 0xff;
-        };
-        auto sub = [&](int x) {
-            uint32_t p = src[static_cast<size_t>(y) * w + x];
-            sb -= p & 0xff;
-            sg -= (p >> 8) & 0xff;
-            sr -= (p >> 16) & 0xff;
-            sa -= (p >> 24) & 0xff;
-        };
-        for (int x = -r; x <= r; ++x) add(std::clamp(x, 0, w - 1));
-        for (int x = 0; x < w; ++x) {
-            dst[static_cast<size_t>(y) * w + x] =
-                static_cast<uint32_t>((sb / window) & 0xff) |
-                (static_cast<uint32_t>((sg / window) & 0xff) << 8) |
-                (static_cast<uint32_t>((sr / window) & 0xff) << 16) |
-                (static_cast<uint32_t>((sa / window) & 0xff) << 24);
-            sub(std::clamp(x - r, 0, w - 1));
-            add(std::clamp(x + r + 1, 0, w - 1));
+static void cf_registry_global(void *, wl_registry *registry, uint32_t name, const char *interface,
+                               uint32_t version) {
+    if (std::strcmp(interface, cutefish_surface_blur_v1_interface.name) == 0) {
+        g_cf_blur = static_cast<cutefish_surface_blur_v1 *>(
+            wl_registry_bind(registry, name, &cutefish_surface_blur_v1_interface, std::min(version, 1u)));
+    } else if (std::strcmp(interface, wl_compositor_interface.name) == 0) {
+        g_wl_compositor = static_cast<wl_compositor *>(
+            wl_registry_bind(registry, name, &wl_compositor_interface, std::min(version, 4u)));
+    } else if (std::strcmp(interface, wl_subcompositor_interface.name) == 0) {
+        g_wl_subcompositor = static_cast<wl_subcompositor *>(
+            wl_registry_bind(registry, name, &wl_subcompositor_interface, 1u));
+    } else if (std::strcmp(interface, wl_shm_interface.name) == 0) {
+        g_wl_shm = static_cast<wl_shm *>(wl_registry_bind(registry, name, &wl_shm_interface, 1u));
+    }
+}
+
+static void cf_registry_global_remove(void *, wl_registry *, uint32_t) {}
+
+static const wl_registry_listener cf_registry_listener = {
+    cf_registry_global,
+    cf_registry_global_remove,
+};
+
+static void search_buffer_release(void *data, wl_buffer *) {
+    static_cast<SearchShmBuffer *>(data)->busy = false;
+}
+
+static const wl_buffer_listener search_buffer_listener = {
+    search_buffer_release,
+};
+
+static void destroy_search_buffers() {
+    for (auto &b : g_search_bufs) {
+        if (b.buffer) {
+            wl_buffer_destroy(b.buffer);
+            b.buffer = nullptr;
+        }
+        if (b.data && b.data != MAP_FAILED) {
+            munmap(b.data, b.size);
+        }
+        b.data = nullptr;
+        b.size = 0;
+        b.width = b.height = 0;
+        b.scale = 1;
+        b.busy = false;
+    }
+    g_search_buf_next = 0;
+}
+
+static void destroy_search_surface() {
+    destroy_search_buffers();
+    if (g_search_subsurface) {
+        wl_subsurface_destroy(g_search_subsurface);
+        g_search_subsurface = nullptr;
+    }
+    if (g_search_surface) {
+        wl_surface_destroy(g_search_surface);
+        g_search_surface = nullptr;
+    }
+}
+
+static void setup_cutefish_glass() {
+    g_glass_active = false;
+    g_cf_blur = nullptr;
+    g_wl_surface = nullptr;
+    g_wl_display = nullptr;
+    g_wl_queue = nullptr;
+    g_wl_compositor = nullptr;
+    g_wl_subcompositor = nullptr;
+    g_wl_shm = nullptr;
+    if (!g_win) return;
+    SDL_PropertiesID props = SDL_GetWindowProperties(g_win);
+    g_wl_display = static_cast<wl_display *>(
+        SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr));
+    g_wl_surface = static_cast<wl_surface *>(
+        SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr));
+    if (!g_wl_display || !g_wl_surface) return;
+    g_wl_queue = wl_display_create_queue(g_wl_display);
+    if (!g_wl_queue) return;
+    wl_registry *registry = wl_display_get_registry(g_wl_display);
+    if (!registry) return;
+    wl_proxy_set_queue(reinterpret_cast<wl_proxy *>(registry), g_wl_queue);
+    wl_registry_add_listener(registry, &cf_registry_listener, nullptr);
+    wl_display_roundtrip_queue(g_wl_display, g_wl_queue);
+    wl_registry_destroy(registry);
+    if (!g_cf_blur) return;
+    wl_proxy_set_queue(reinterpret_cast<wl_proxy *>(g_cf_blur), g_wl_queue);
+    g_glass_active = true;
+    // Superficie hija para la píldora de búsqueda: así tiene su propio
+    // rectángulo de vidrio líquido independiente del panel de iconos.
+    if (g_wl_compositor && g_wl_subcompositor && g_wl_shm) {
+        g_search_surface = wl_compositor_create_surface(g_wl_compositor);
+        if (g_search_surface) {
+            g_search_subsurface = wl_subcompositor_get_subsurface(g_wl_subcompositor, g_search_surface,
+                                                                     g_wl_surface);
+            if (g_search_subsurface) {
+                wl_subsurface_set_desync(g_search_subsurface);
+                wl_region *empty = wl_compositor_create_region(g_wl_compositor);
+                if (empty) {
+                    wl_surface_set_input_region(g_search_surface, empty);
+                    wl_region_destroy(empty);
+                }
+            } else {
+                wl_surface_destroy(g_search_surface);
+                g_search_surface = nullptr;
+            }
         }
     }
 }
 
-static void box_blur_v(const std::vector<uint32_t> &src, std::vector<uint32_t> &dst, int w, int h, int r) {
-    const int window = 2 * r + 1;
-    for (int x = 0; x < w; ++x) {
-        long long sb = 0, sg = 0, sr = 0, sa = 0;
-        auto add = [&](int y) {
-            uint32_t p = src[static_cast<size_t>(y) * w + x];
-            sb += p & 0xff;
-            sg += (p >> 8) & 0xff;
-            sr += (p >> 16) & 0xff;
-            sa += (p >> 24) & 0xff;
-        };
-        auto sub = [&](int y) {
-            uint32_t p = src[static_cast<size_t>(y) * w + x];
-            sb -= p & 0xff;
-            sg -= (p >> 8) & 0xff;
-            sr -= (p >> 16) & 0xff;
-            sa -= (p >> 24) & 0xff;
-        };
-        for (int y = -r; y <= r; ++y) add(std::clamp(y, 0, h - 1));
-        for (int y = 0; y < h; ++y) {
-            dst[static_cast<size_t>(y) * w + x] =
-                static_cast<uint32_t>((sb / window) & 0xff) |
-                (static_cast<uint32_t>((sg / window) & 0xff) << 8) |
-                (static_cast<uint32_t>((sr / window) & 0xff) << 16) |
-                (static_cast<uint32_t>((sa / window) & 0xff) << 24);
-            sub(std::clamp(y - r, 0, h - 1));
-            add(std::clamp(y + r + 1, 0, h - 1));
-        }
-    }
+static void set_glass_material(cutefish_surface_blur_v1 *blur, wl_surface *surface, double tint_rgb,
+                               double tint_alpha) {
+    auto fx = [](double v) { return wl_fixed_from_double(v); };
+    cutefish_surface_blur_v1_set_glass(blur, surface);
+    cutefish_surface_blur_v1_set_glass_material(blur, surface, fx(1.0), fx(14), fx(16), fx(1.7), fx(2.5),
+                                                fx(36), fx(0));
+    cutefish_surface_blur_v1_set_glass_lighting(blur, surface, fx(50), fx(0), fx(42), fx(0), fx(0), fx(4));
+    cutefish_surface_blur_v1_set_glass_tint(blur, surface, fx(tint_rgb), fx(tint_rgb), fx(tint_rgb),
+                                            fx(tint_alpha));
+    cutefish_surface_blur_v1_set_glass_saturation(blur, surface, fx(1.3));
+    cutefish_surface_blur_v1_set_glass_rim(blur, surface, fx(1.0));
 }
 
-static void blur_background_image() {
-    if (!g_bg_image) return;
-    int w = g_bg_image->width();
-    int h = g_bg_image->height();
-    if (w <= 0 || h <= 0) return;
-    std::vector<uint32_t> pixels(static_cast<size_t>(w) * h);
-    SkImageInfo info = SkImageInfo::Make(w, h, kRGBA_8888_SkColorType, kPremul_SkAlphaType);
-    if (!g_bg_image->readPixels(info, pixels.data(), static_cast<size_t>(w) * 4, 0, 0)) return;
-    // Desenfoca a baja resolución (rápido incluso en 1080p/4K) y luego se
-    // estira con interpolación lineal: vidrio líquido sin coste apreciable.
-    int factor = std::max(1, std::max(w, h) / 420);
-    int sw = (w + factor - 1) / factor;
-    int sh = (h + factor - 1) / factor;
-    std::vector<uint32_t> small(static_cast<size_t>(sw) * sh);
-    for (int y = 0; y < sh; ++y) {
-        for (int x = 0; x < sw; ++x) {
-            small[static_cast<size_t>(y) * sw + x] =
-                pixels[static_cast<size_t>(std::min(h - 1, y * factor)) * w + std::min(w - 1, x * factor)];
+static void draw_search_bar(SkCanvas *c, float W, float H, bool glass);
+
+static void render_search_surface(float search_w, float search_h, float factor, float canvas_scale) {
+    if (!g_search_surface || !g_wl_shm) return;
+    if (g_wl_display && g_wl_queue) wl_display_dispatch_queue_pending(g_wl_display, g_wl_queue);
+    int ww = 0, wh = 0;
+    SDL_GetWindowSize(g_win, &ww, &wh);
+    if (wh <= 0) return;
+    int pixel_scale = std::max(1, static_cast<int>(std::lround(static_cast<double>(canvas_scale) / factor)));
+    int buf_w = std::max(1, static_cast<int>(std::lround(search_w * factor * pixel_scale)));
+    int buf_h = std::max(1, static_cast<int>(std::lround(search_h * factor * pixel_scale)));
+    SearchShmBuffer *chosen = nullptr;
+    for (int i = 0; i < 2; ++i) {
+        int idx = (g_search_buf_next + i) % 2;
+        SearchShmBuffer &b = g_search_bufs[idx];
+        if (!b.busy && b.buffer && b.width == buf_w && b.height == buf_h && b.scale == pixel_scale) {
+            chosen = &b;
+            g_search_buf_next = (idx + 1) % 2;
+            break;
         }
     }
-    std::vector<uint32_t> tmp(small.size());
-    int radius = std::max(3, sw / 42);
-    for (int pass = 0; pass < 2; ++pass) {
-        box_blur_h(small, tmp, sw, sh, radius);
-        box_blur_v(tmp, small, sw, sh, radius);
+    if (!chosen) {
+        // Recrear ambos buffers si cambió el tamaño.
+        bool size_changed = false;
+        for (auto &b : g_search_bufs) {
+            if (b.buffer && (b.width != buf_w || b.height != buf_h || b.scale != pixel_scale)) size_changed = true;
+        }
+        if (size_changed) destroy_search_buffers();
+        for (auto &b : g_search_bufs) {
+            if (b.buffer) continue;
+            size_t stride = static_cast<size_t>(buf_w) * 4;
+            size_t size = stride * static_cast<size_t>(buf_h);
+            int fd = static_cast<int>(syscall(SYS_memfd_create, "aso-buscar-search", MFD_CLOEXEC));
+            if (fd < 0) return;
+            if (ftruncate(fd, static_cast<off_t>(size)) < 0) {
+                close(fd);
+                return;
+            }
+            void *data = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (data == MAP_FAILED) {
+                close(fd);
+                return;
+            }
+            wl_shm_pool *pool = wl_shm_create_pool(g_wl_shm, fd, static_cast<int32_t>(size));
+            wl_buffer *buffer = pool ? wl_shm_pool_create_buffer(pool, 0, buf_w, buf_h,
+                                                                 static_cast<int32_t>(stride),
+                                                                 WL_SHM_FORMAT_ARGB8888)
+                                     : nullptr;
+            if (pool) wl_shm_pool_destroy(pool);
+            close(fd);
+            if (!buffer) {
+                munmap(data, size);
+                return;
+            }
+            b.buffer = buffer;
+            b.data = data;
+            b.size = size;
+            b.width = buf_w;
+            b.height = buf_h;
+            b.scale = pixel_scale;
+            b.busy = false;
+            wl_buffer_add_listener(b.buffer, &search_buffer_listener, &b);
+        }
+        for (int i = 0; i < 2; ++i) {
+            int idx = (g_search_buf_next + i) % 2;
+            if (!g_search_bufs[idx].busy) {
+                chosen = &g_search_bufs[idx];
+                g_search_buf_next = (idx + 1) % 2;
+                break;
+            }
+        }
     }
-    SkImageInfo small_info = SkImageInfo::Make(sw, sh, kRGBA_8888_SkColorType, kPremul_SkAlphaType);
-    SkBitmap bitmap;
-    if (!bitmap.tryAllocPixels(small_info)) return;
-    unsigned char *dst = static_cast<unsigned char *>(bitmap.getPixels());
-    for (int y = 0; y < sh; ++y) {
-        std::memcpy(dst + static_cast<size_t>(y) * bitmap.rowBytes(),
-                    small.data() + static_cast<size_t>(y) * sw, static_cast<size_t>(sw) * 4);
+    if (!chosen) return;
+    std::fill(static_cast<uint32_t *>(chosen->data),
+              static_cast<uint32_t *>(chosen->data) + static_cast<size_t>(buf_w) * buf_h, 0u);
+    auto canvas = SkCanvas::MakeRasterDirectN32(buf_w, buf_h,
+                                                reinterpret_cast<SkPMColor *>(chosen->data),
+                                                static_cast<size_t>(buf_w) * 4);
+    if (canvas) {
+        canvas->clear(SkColorSetARGB(0, 0, 0, 0));
+        canvas->save();
+        float scale = static_cast<float>(buf_w) / search_w;
+        canvas->scale(scale, scale);
+        draw_search_bar(canvas.get(), search_w, search_h, true);
+        canvas->restore();
     }
-    g_bg_image = SkImages::RasterFromBitmap(bitmap);
+    wl_surface_set_buffer_scale(g_search_surface, pixel_scale);
+    wl_surface_attach(g_search_surface, chosen->buffer, 0, 0);
+    wl_surface_damage_buffer(g_search_surface, 0, 0, buf_w, buf_h);
+    wl_surface_commit(g_search_surface);
+    chosen->busy = true;
 }
 
-static void capture_desktop_background() {
-    g_bg_image.reset();
-    g_bg_path = "/tmp/aso-buscar-bg-" + std::to_string(getuid()) + ".png";
-    unlink(g_bg_path.c_str());
-    // Silenciar las notificaciones mientras se toma la captura para que no
-    // aparezca el aviso «Captura de pantalla» encima del spotlight.
-    std::string dnd = "gdbus call --session --dest org.cutefish.Notification --object-path /Notification "
-                      "--method ";
-    std::string prop = run_capture(dnd + "org.freedesktop.DBus.Properties.Get org.cutefish.Notification "
-                                         "doNotDisturb 2>/dev/null");
-    bool was_dnd = prop.find("true") != std::string::npos;
-    std::system((dnd + "org.cutefish.Notification.setDoNotDisturb true >/dev/null 2>&1").c_str());
-    usleep(60000);
-    std::string cmd = "cutefish-screenshot " + shell_quote(g_bg_path) + " >/dev/null 2>&1";
-    int rc = std::system(cmd.c_str());
-    if (!was_dnd) {
-        std::system((dnd + "org.cutefish.Notification.setDoNotDisturb false >/dev/null 2>&1").c_str());
+static void update_cutefish_glass(float Wl, float H, float canvas_scale) {
+    if (!g_glass_active || !g_cf_blur || !g_wl_surface || !g_win) return;
+    int ww = 0, wh = 0;
+    SDL_GetWindowSize(g_win, &ww, &wh);
+    if (wh <= 0) return;
+    const float factor = static_cast<float>(wh) / 800.0f;
+    const float panel_w = std::min(1080.0f, Wl - 110.0f);
+    const float px = (Wl - panel_w) / 2.0f;
+    const float panel_y = 124.0f;
+    const float panel_h = std::max(220.0f, H - 130.0f - panel_y);
+    const int x = static_cast<int>(std::lround(px * factor));
+    const int y = static_cast<int>(std::lround(panel_y * factor));
+    const int w = static_cast<int>(std::lround(panel_w * factor));
+    const int h = static_cast<int>(std::lround(panel_h * factor));
+    const int r = static_cast<int>(std::lround(30.0f * factor));
+    // Panel de iconos: vidrio del dock de Cutefish en modo oscuro.
+    cutefish_surface_blur_v1_set(g_cf_blur, g_wl_surface, x, y, w, h, r);
+    set_glass_material(g_cf_blur, g_wl_surface, 0.06, 0.68);
+
+    if (g_search_surface && g_search_subsurface) {
+        const float search_w = std::min(660.0f, Wl - 120.0f);
+        const float search_x = (Wl - search_w) / 2.0f;
+        const float search_y = 44.0f;
+        const float search_h = 62.0f;
+        const int sx = static_cast<int>(std::lround(search_x * factor));
+        const int sy = static_cast<int>(std::lround(search_y * factor));
+        const int sw = static_cast<int>(std::lround(search_w * factor));
+        const int sh = static_cast<int>(std::lround(search_h * factor));
+        const int sr = static_cast<int>(std::lround(search_h * factor / 2.0f));
+        wl_subsurface_set_position(g_search_subsurface, sx, sy);
+        cutefish_surface_blur_v1_set(g_cf_blur, g_search_surface, 0, 0, sw, sh, sr);
+        // Píldora de búsqueda: vidrio oscuro algo más tintado.
+        set_glass_material(g_cf_blur, g_search_surface, 0.07, 0.72);
+        render_search_surface(search_w, search_h, factor, canvas_scale);
     }
-    if (rc != 0) return;
-    sk_sp<SkData> data = SkData::MakeFromFileName(g_bg_path.c_str());
-    if (data) g_bg_image = SkImages::DeferredFromEncodedData(data);
-    blur_background_image();
+    wl_display_flush(g_wl_display);
 }
 
 static bool ensure_sdl() {
@@ -1978,10 +2235,12 @@ static bool ensure_sdl() {
     // X11/XWayland (el daemon de autostart puede no tener XAUTHORITY).
     if (std::getenv("WAYLAND_DISPLAY") && *std::getenv("WAYLAND_DISPLAY")) {
         setenv("SDL_VIDEODRIVER", "wayland", 0);
-        SDL_SetHint("SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR", "0");
+        setenv("SDL_VIDEO_DRIVER", "wayland", 0);
+        SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland");
+        SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_ALLOW_LIBDECOR, "0");
     }
     SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
-    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return false;
     }
@@ -1992,22 +2251,24 @@ static bool ensure_sdl() {
 static void launcher_show() {
     if (g_ui.visible) return;
     if (!ensure_sdl()) return;
-    capture_desktop_background();
-    g_win = SDL_CreateWindow("Buscar e Instalar", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, 1280, 800,
-                             SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_BORDERLESS);
+    g_win = SDL_CreateWindow("Buscar e Instalar", 1280, 800,
+                             SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS | SDL_WINDOW_TRANSPARENT |
+                             SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!g_win) {
         std::fprintf(stderr, "buscar-e-instalar: SDL_CreateWindow: %s\n", SDL_GetError());
         return;
     }
-    g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_SOFTWARE);
-    if (!g_ren) g_ren = SDL_CreateRenderer(g_win, -1, 0);
+    g_ren = SDL_CreateRenderer(g_win, "software");
+    if (!g_ren) g_ren = SDL_CreateRenderer(g_win, nullptr);
     if (!g_ren) {
         std::fprintf(stderr, "buscar-e-instalar: SDL_CreateRenderer: %s\n", SDL_GetError());
         SDL_DestroyWindow(g_win);
         g_win = nullptr;
         return;
     }
-    SDL_StartTextInput();
+    SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_NONE);
+    setup_cutefish_glass();
+    SDL_StartTextInput(g_win);
     g_ui.visible = true;
     g_ui.query.clear();
     g_ui.selected = 0;
@@ -2209,11 +2470,11 @@ static void handle_key(SDL_Keycode sym, bool ctrl, bool alt, bool meta) {
         set_query(q);
         return;
     }
-    if (sym == SDLK_u && ctrl) {
+    if (sym == SDLK_U && ctrl) {
         set_query("");
         return;
     }
-    if (sym == SDLK_v && ctrl) {
+    if (sym == SDLK_V && ctrl) {
         char *clip = SDL_GetClipboardText();
         if (clip) {
             std::string q = g_ui.query;
@@ -2225,7 +2486,7 @@ static void handle_key(SDL_Keycode sym, bool ctrl, bool alt, bool meta) {
         }
         return;
     }
-    if (sym == SDLK_w && ctrl) {
+    if (sym == SDLK_W && ctrl) {
         std::string q = g_ui.query;
         while (!q.empty() && std::isspace(static_cast<unsigned char>(q.back()))) q.pop_back();
         while (!q.empty() && !std::isspace(static_cast<unsigned char>(q.back()))) q.pop_back();
@@ -2315,57 +2576,51 @@ static void add_hit(float x, float y, float w, float h, const std::string &actio
     g_hits.push_back(Hit{x, y, w, h, action});
 }
 
-static void draw_ui(SkCanvas *c, float W, float H) {
-    // Fondo: captura del escritorio con velo claro translúcido (efecto
-    // Spotlight/Launchpad flotante sobre el escritorio).
-    if (g_bg_image) {
-        SkPaint bp;
-        bp.setAntiAlias(true);
-        c->drawImageRect(g_bg_image.get(), SkRect::MakeXYWH(0, 0, W, H),
-                         SkSamplingOptions(SkFilterMode::kLinear), &bp);
-        SkPaint frost;
-        frost.setColor(SkColorSetARGB(58, 232, 236, 244));
-        c->drawRect(SkRect::MakeXYWH(0, 0, W, H), frost);
-    } else {
-        SkPaint bg;
-        bg.setColor(COL_FONDO);
-        c->drawRect(SkRect::MakeXYWH(0, 0, W, H), bg);
+static void draw_search_bar(SkCanvas *c, float W, float H, bool glass) {
+    if (!glass) {
+        fill_round(c, 0.0f, 10.0f, W, H, H / 2.0f, SkColorSetARGB(55, 0, 0, 0));
+        fill_round(c, 0.0f, 4.0f, W, H, H / 2.0f, SkColorSetARGB(45, 0, 0, 0));
+        fill_round(c, 0.0f, 0.0f, W, H, H / 2.0f, SkColorSetARGB(202, 34, 36, 43));
+        stroke_round(c, 0.0f, 0.0f, W, H, H / 2.0f, SkColorSetARGB(85, 255, 255, 255), 1.5f);
     }
-
-    const float search_w = std::min(660.0f, W - 120.0f);
-    const float search_x = (W - search_w) / 2.0f;
-    const float search_y = 44.0f;
-    const float search_h = 62.0f;
-
-    // Píldora de búsqueda flotante.
-    fill_round(c, search_x, search_y + 10.0f, search_w, search_h, search_h / 2.0f, SkColorSetARGB(55, 0, 0, 0));
-    fill_round(c, search_x, search_y + 4.0f, search_w, search_h, search_h / 2.0f, SkColorSetARGB(45, 0, 0, 0));
-    fill_round(c, search_x, search_y, search_w, search_h, search_h / 2.0f, SkColorSetARGB(202, 34, 36, 43));
-    stroke_round(c, search_x, search_y, search_w, search_h, search_h / 2.0f, SkColorSetARGB(85, 255, 255, 255), 1.5f);
-    add_hit(search_x, search_y, search_w, search_h, "noop");
-
     SkPaint ip;
     ip.setAntiAlias(true);
-    ip.setColor(SkColorSetARGB(175, 235, 238, 244));
+    ip.setColor(SkColorSetARGB(185, 235, 238, 244));
     ip.setStyle(SkPaint::kStroke_Style);
     ip.setStrokeWidth(2.4f);
-    c->drawCircle(search_x + 38.0f, search_y + 29.0f, 8.0f, ip);
-    c->drawLine(search_x + 44.0f, search_y + 35.0f, search_x + 50.0f, search_y + 41.0f, ip);
-
+    c->drawCircle(38.0f, 29.0f, 8.0f, ip);
+    c->drawLine(44.0f, 35.0f, 50.0f, 41.0f, ip);
     if (g_ui.query.empty()) {
-        draw_text(c, "Buscar e Instalar", search_x + 68.0f, search_y + 39.0f, 20.0f,
-                  SkColorSetARGB(185, 235, 238, 244), 0, search_w - 100.0f);
+        draw_text(c, "Buscar e Instalar", 68.0f, 39.0f, 20.0f, SkColorSetARGB(195, 235, 238, 244), 0, W - 100.0f);
     } else {
-        draw_text(c, g_ui.query, search_x + 68.0f, search_y + 39.0f, 22.0f, COL_BLANCO, 0, search_w - 100.0f);
+        draw_text(c, g_ui.query, 68.0f, 39.0f, 22.0f, COL_BLANCO, 0, W - 100.0f);
         float qw = measure_text(g_ui.query, 22.0f, false);
-        float caret_x = std::min(search_x + search_w - 28.0f, search_x + 70.0f + qw + 2.0f);
+        float caret_x = std::min(W - 28.0f, 70.0f + qw + 2.0f);
         auto now = std::chrono::steady_clock::now().time_since_epoch();
         bool blink = (std::chrono::duration_cast<std::chrono::milliseconds>(now).count() / 500) % 2 == 0;
         if (blink) {
             SkPaint cp;
             cp.setColor(COL_VERDE);
-            c->drawRect(SkRect::MakeXYWH(caret_x, search_y + 16.0f, 2.0f, 30.0f), cp);
+            c->drawRect(SkRect::MakeXYWH(caret_x, 16.0f, 2.0f, 30.0f), cp);
         }
+    }
+}
+
+static void draw_ui(SkCanvas *c, float W, float H) {
+    // Fondo transparente: se ve el escritorio real detrás de la ventana.
+    const float search_w = std::min(660.0f, W - 120.0f);
+    const float search_x = (W - search_w) / 2.0f;
+    const float search_y = 44.0f;
+    const float search_h = 62.0f;
+
+    // Píldora de búsqueda: si el vidrio de Cutefish está activo se dibuja en
+    // una superficie hija con su propio rectángulo glass; si no, aquí.
+    add_hit(search_x, search_y, search_w, search_h, "noop");
+    if (!g_glass_active) {
+        c->save();
+        c->translate(search_x, search_y);
+        draw_search_bar(c, search_w, search_h, false);
+        c->restore();
     }
 
     const float panel_w = std::min(1080.0f, W - 110.0f);
@@ -2376,10 +2631,12 @@ static void draw_ui(SkCanvas *c, float W, float H) {
     const float panel_bottom_limit = H - 130.0f;
     float panel_h = std::max(220.0f, panel_bottom_limit - panel_y);
 
-    fill_round(c, px, panel_y + 14.0f, panel_w, panel_h, 30.0f, SkColorSetARGB(70, 0, 0, 0));
-    fill_round(c, px, panel_y + 6.0f, panel_w, panel_h, 30.0f, SkColorSetARGB(55, 0, 0, 0));
-    fill_round(c, px, panel_y, panel_w, panel_h, 30.0f, SkColorSetARGB(176, 52, 55, 63));
-    stroke_round(c, px, panel_y, panel_w, panel_h, 30.0f, SkColorSetARGB(90, 255, 255, 255), 1.4f);
+    if (!g_glass_active) {
+        fill_round(c, px, panel_y + 14.0f, panel_w, panel_h, 30.0f, SkColorSetARGB(70, 0, 0, 0));
+        fill_round(c, px, panel_y + 6.0f, panel_w, panel_h, 30.0f, SkColorSetARGB(55, 0, 0, 0));
+        fill_round(c, px, panel_y, panel_w, panel_h, 30.0f, SkColorSetARGB(176, 52, 55, 63));
+        stroke_round(c, px, panel_y, panel_w, panel_h, 30.0f, SkColorSetARGB(90, 255, 255, 255), 1.4f);
+    }
     add_hit(px, panel_y, panel_w, panel_h, "noop");
 
     const int cols = std::clamp(static_cast<int>(panel_w / 150.0f), 4, 8);
@@ -2476,13 +2733,18 @@ static void draw_ui(SkCanvas *c, float W, float H) {
             const float icon_y = y + 8.0f;
             InstallState ist;
             bool installing = install_state_for(res.key, ist);
+            bool drew_icon = false;
             if (installing) {
-                draw_pie_progress(c, icon_x + icon_s / 2.0f, icon_y + icon_s / 2.0f, 31.0f, ist.progress);
+                draw_squircle_tile(c, icon_x, icon_y, icon_s, SkColorSetARGB(242, 246, 247, 250));
+                draw_pie_progress(c, icon_x + icon_s / 2.0f, icon_y + icon_s / 2.0f, 26.0f, ist.progress);
+                drew_icon = true;
             } else if (!res.icon_path.empty()) {
-                draw_icon_image(c, res.icon_path, icon_x, icon_y, icon_s, 16.0f);
-            } else {
+                drew_icon = draw_icon_image(c, res.icon_path, icon_x, icon_y, icon_s, 16.0f);
+            }
+            if (!drew_icon) {
                 SkColor ic = color_for_key(res.key);
-                fill_round(c, icon_x, icon_y, icon_s, icon_s, 16.0f, ic);
+                draw_squircle_tile(c, icon_x, icon_y, icon_s, SkColorSetARGB(242, 246, 247, 250));
+                draw_squircle_tile(c, icon_x + 2.0f, icon_y + 2.0f, icon_s - 4.0f, ic, false);
                 std::string letter = "?";
                 if (res.type == RES_FILE) letter = "F";
                 else if (res.type == RES_WEB) letter = "W";
@@ -2818,30 +3080,30 @@ static int run_ui(bool foreground) {
 
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
-            if (ev.type == SDL_QUIT) {
+            if (ev.type == SDL_EVENT_QUIT) {
                 launcher_hide();
-            } else if (ev.type == SDL_KEYDOWN) {
-                SDL_Keymod mod = static_cast<SDL_Keymod>(ev.key.keysym.mod);
-                handle_key(ev.key.keysym.sym, (mod & KMOD_CTRL) != 0, (mod & KMOD_ALT) != 0, (mod & KMOD_GUI) != 0);
+            } else if (ev.type == SDL_EVENT_KEY_DOWN) {
+                SDL_Keymod mod = ev.key.mod;
+                handle_key(ev.key.key, (mod & SDL_KMOD_CTRL) != 0, (mod & SDL_KMOD_ALT) != 0, (mod & SDL_KMOD_GUI) != 0);
                 mark_dirty();
-            } else if (ev.type == SDL_TEXTINPUT) {
+            } else if (ev.type == SDL_EVENT_TEXT_INPUT) {
                 handle_text(ev.text.text);
                 mark_dirty();
-            } else if (ev.type == SDL_MOUSEMOTION) {
+            } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
                 int ow = 0, oh = 0;
-                SDL_GetRendererOutputSize(g_ren, &ow, &oh);
+                SDL_GetCurrentRenderOutputSize(g_ren, &ow, &oh);
                 float scale = static_cast<float>(std::max(1, oh)) / 800.0f;
-                fill_hover(static_cast<float>(ev.motion.x) / scale, static_cast<float>(ev.motion.y) / scale);
-            } else if (ev.type == SDL_MOUSEBUTTONDOWN) {
+                fill_hover(ev.motion.x / scale, ev.motion.y / scale);
+            } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
                 int ow = 0, oh = 0;
-                SDL_GetRendererOutputSize(g_ren, &ow, &oh);
+                SDL_GetCurrentRenderOutputSize(g_ren, &ow, &oh);
                 float scale = static_cast<float>(std::max(1, oh)) / 800.0f;
                 if (ev.button.button == SDL_BUTTON_LEFT) {
-                    click_at(static_cast<float>(ev.button.x) / scale, static_cast<float>(ev.button.y) / scale);
+                    click_at(ev.button.x / scale, ev.button.y / scale);
                 } else if (ev.button.button == SDL_BUTTON_RIGHT) {
-                    right_click_at(static_cast<float>(ev.button.x) / scale, static_cast<float>(ev.button.y) / scale);
+                    right_click_at(ev.button.x / scale, ev.button.y / scale);
                 }
-            } else if (ev.type == SDL_MOUSEWHEEL) {
+            } else if (ev.type == SDL_EVENT_MOUSE_WHEEL) {
                 if (g_ui.ctx_open) continue;
                 if (ev.wheel.y > 0) grid_move(0, -1);
                 else if (ev.wheel.y < 0) grid_move(0, 1);
@@ -2858,11 +3120,13 @@ static int run_ui(bool foreground) {
         if (!g_dirty.exchange(false)) continue;
 
         int ow = 0, oh = 0;
-        if (SDL_GetRendererOutputSize(g_ren, &ow, &oh) != 0 || ow <= 0 || oh <= 0) SDL_GetWindowSize(g_win, &ow, &oh);
+        if (!SDL_GetCurrentRenderOutputSize(g_ren, &ow, &oh) || ow <= 0 || oh <= 0)
+            SDL_GetWindowSize(g_win, &ow, &oh);
         if (ow <= 0 || oh <= 0) { ow = 1280; oh = 800; }
         if (ow != g_tex_w || oh != g_tex_h) {
             if (g_tex) SDL_DestroyTexture(g_tex);
             g_tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, ow, oh);
+            if (g_tex) SDL_SetTextureBlendMode(g_tex, SDL_BLENDMODE_NONE);
             g_tex_w = ow;
             g_tex_h = oh;
             g_pixels.assign(static_cast<size_t>(ow) * static_cast<size_t>(oh), 0);
@@ -2875,15 +3139,18 @@ static int run_ui(bool foreground) {
         auto canvas = SkCanvas::MakeRasterDirectN32(ow, oh, reinterpret_cast<SkPMColor *>(g_pixels.data()),
                                                     static_cast<size_t>(ow) * 4);
         if (canvas) {
-            canvas->clear(COL_FONDO);
+            canvas->clear(SkColorSetARGB(0, 0, 0, 0));
             canvas->save();
             canvas->scale(scale, scale);
             draw_ui(canvas.get(), Wl, 800.0f);
             canvas->restore();
         }
+        update_cutefish_glass(Wl, 800.0f, scale);
         SDL_UpdateTexture(g_tex, nullptr, g_pixels.data(), ow * 4);
+        SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_NONE);
+        SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 0);
         SDL_RenderClear(g_ren);
-        SDL_RenderCopy(g_ren, g_tex, nullptr, nullptr);
+        SDL_RenderTexture(g_ren, g_tex, nullptr, nullptr);
         SDL_RenderPresent(g_ren);
     }
 

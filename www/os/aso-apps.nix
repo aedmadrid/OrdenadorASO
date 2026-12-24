@@ -39,26 +39,30 @@ let
     version = "1.0.0";
     src = ./assets/buscar-e-instalar.cpp;
     dontUnpack = true;
-    nativeBuildInputs = [ pkgs.pkg-config ];
+    nativeBuildInputs = [ pkgs.pkg-config pkgs.wayland-scanner ];
     buildInputs = [
       pkgs.skia
-      pkgs.SDL2
-      pkgs.SDL2.dev
+      pkgs.sdl3
       pkgs.nlohmann_json
       pkgs.fontconfig
       pkgs.librsvg
       pkgs.cairo
+      pkgs.wayland
     ];
-    env.PKG_CONFIG_PATH = "${pkgs.SDL2.dev}/lib/pkgconfig:${pkgs.skia}/lib/pkgconfig:${lib.getDev pkgs.fontconfig}/lib/pkgconfig:${lib.getDev pkgs.cairo}/lib/pkgconfig:${lib.getDev pkgs.librsvg}/lib/pkgconfig";
+    env.PKG_CONFIG_PATH = "${lib.getDev pkgs.sdl3}/lib/pkgconfig:${pkgs.skia}/lib/pkgconfig:${lib.getDev pkgs.fontconfig}/lib/pkgconfig:${lib.getDev pkgs.cairo}/lib/pkgconfig:${lib.getDev pkgs.librsvg}/lib/pkgconfig:${lib.getDev pkgs.wayland}/lib/pkgconfig:${pkgs.wayland}/lib/pkgconfig";
     buildPhase = ''
       runHook preBuild
       mkdir -p build
+      wayland-scanner client-header ${./assets/cutefish-surface-blur-v1.xml} build/cutefish-surface-blur-client-protocol.h
+      wayland-scanner private-code ${./assets/cutefish-surface-blur-v1.xml} build/cutefish-surface-blur-protocol.c
+      $CC -O2 -c build/cutefish-surface-blur-protocol.c -o build/cutefish-surface-blur-protocol.o \
+        $(pkg-config --cflags wayland-client)
       c++ -std=c++20 -O2 -pthread -Wall -Wextra -Wno-unused-parameter \
         -DASO_FONT_MAIN='"${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf"' \
         -DASO_FONT_TITLE='"${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans-Bold.ttf"' \
-        -I${pkgs.nlohmann_json}/include \
-        "$src" -o build/buscar-e-instalar \
-        $(pkg-config --cflags --libs sdl2 skia fontconfig librsvg-2.0 cairo)
+        -I${pkgs.nlohmann_json}/include -Ibuild \
+        "$src" build/cutefish-surface-blur-protocol.o -o build/buscar-e-instalar \
+        $(pkg-config --cflags --libs sdl3 skia fontconfig librsvg-2.0 cairo wayland-client)
       runHook postBuild
     '';
     installPhase = ''
