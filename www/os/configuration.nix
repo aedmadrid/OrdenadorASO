@@ -14,6 +14,11 @@ in
     ./hardware-configuration.nix
   ];
 
+  # Menos escrituras innecesarias de atime en discos lentos (sin discard
+  # continuo: usamos fstrim periódico).
+  fileSystems."/".options = [ "noatime" ];
+  fileSystems."/ASO".options = [ "noatime" ];
+
   system.nixos.distroName = "ASOLinux";
   system.nixos.distroId = "asolinux";
   system.nixos.vendorName = "AEDM";
@@ -147,6 +152,37 @@ in
   hardware.bluetooth.enable = true;
   hardware.bluetooth.powerOnBoot = true;
   hardware.graphics.enable = true;
+  # VA-API Haswell (Mac mini 2014) y también iHD para Intel más nuevos (HP).
+  hardware.graphics.extraPackages = with pkgs; [
+    intel-vaapi-driver
+    intel-media-driver
+    libvdpau-va-gl
+  ];
+
+  # Memoria: zram como swap comprimida y ajustes de reclaim para 4 GB.
+  zramSwap.enable = true;
+  zramSwap.algorithm = "zstd";
+  zramSwap.memoryPercent = 50;
+  boot.kernel.sysctl = {
+    "vm.swappiness" = 180;
+    "vm.page-cluster" = 0;
+    "vm.watermark_boost_factor" = 0;
+    "vm.watermark_scale_factor" = 125;
+  };
+  services.fstrim.enable = true;
+
+  # Evitar cuelgues por thrashing en equipos públicos: earlyoom mata un
+  # proceso pesado concreto y protege compositor/sesión/roaming/greeter.
+  services.earlyoom.enable = true;
+  services.earlyoom.freeMemThreshold = 10;
+  services.earlyoom.freeMemKillThreshold = 5;
+  services.earlyoom.freeSwapThreshold = 10;
+  services.earlyoom.freeSwapKillThreshold = 5;
+  services.earlyoom.extraArgs = [
+    "--avoid" "(cutefish|cage|aso-roaming|aso-greeter|python3|Xwayland|greetd|systemd|dbus-daemon)"
+  ];
+  systemd.oomd.enable = false;
+
   boot.kernelModules = [ "wl" ];
   boot.extraModulePackages = [ config.boot.kernelPackages.broadcom_sta ];
   boot.blacklistedKernelModules = [ "b43" "b43legacy" "bcma" "ssb" "brcmsmac" "brcmfmac" ];
@@ -157,6 +193,7 @@ in
     vim
     bluez
     google-chrome
+    apps.google-chrome-aso
     notion-electron
     apps.affinity-studio
     apps.artcraft-launcher
@@ -171,6 +208,11 @@ in
   ];
 
   # Carpetas XDG siempre en español para cada usuario nuevo.
+  # Política global de Chrome: Memory Saver / ahorro de RAM.
+  environment.etc."opt/chrome/policies/managed/aso.json".text = ''
+    { "HighEfficiencyModeEnabled": true }
+  '';
+
   environment.etc."xdg/user-dirs.defaults".text = ''
     DESKTOP=Escritorio
     DOWNLOAD=Descargas
@@ -205,6 +247,7 @@ in
       ExecStart = "${aso.aso-roaming}/bin/aso-roaming serve";
       Restart = "always";
       RestartSec = 2;
+      IOSchedulingClass = "idle";
     };
   };
 
@@ -219,6 +262,7 @@ in
       ExecStart = "${aso.aso-update}/bin/aso-update";
       TimeoutStartSec = "4h";
       Nice = 10;
+      IOSchedulingClass = "idle";
     };
   };
   systemd.timers.aso-update = {
@@ -233,8 +277,8 @@ in
   # Limpieza automática de generaciones antiguas para no llenar el disco.
   nix.gc = {
     automatic = true;
-    dates = "weekly";
-    options = "--delete-older-than 14d";
+    dates = "daily";
+    options = "--delete-older-than 7d";
   };
   nix.settings.auto-optimise-store = true;
 

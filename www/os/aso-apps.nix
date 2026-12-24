@@ -8,6 +8,17 @@ let
     install -Dm444 ${./assets/notion.png} $out/share/icons/hicolor/256x256/apps/notion-electron.png
     install -Dm444 ${./assets/notion.png} $out/share/icons/hicolor/512x512/apps/notion-electron.png
     install -Dm644 ${./assets/notion-electron.desktop} $out/share/applications/notion-electron.desktop
+    # Chrome lanzado sin XWayland, con un proceso por sitio y VA-API.
+    install -Dm644 ${./assets/google-chrome.desktop} $out/share/applications/google-chrome.desktop
+  '';
+
+  google-chrome-aso = pkgs.writeScriptBin "google-chrome-aso" ''
+    #!${pkgs.runtimeShell}
+    exec ${pkgs.google-chrome}/bin/google-chrome-stable \
+      --ozone-platform=wayland \
+      --process-per-site \
+      --enable-features=VaapiVideoDecoder,VaapiVideoDecodeLinuxGL \
+      "$@"
   '';
 
   # Desktop entries que ocultan apps que no queremos en el launchpad.
@@ -76,5 +87,5 @@ APP="$(affinity_dir)"'
   };
 in
 {
-  inherit aso-branding aso-hidden-apps affinity-studio artcraft-launcher;
+  inherit aso-branding aso-hidden-apps affinity-studio artcraft-launcher google-chrome-aso;
 }

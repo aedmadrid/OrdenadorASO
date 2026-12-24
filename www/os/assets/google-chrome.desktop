@@ -1,0 +1,21 @@
+[Desktop Entry]
+Version=1.0
+Name=Google Chrome
+GenericName=Web Browser
+Comment=Accede a Internet
+Exec=google-chrome-aso %U
+StartupNotify=true
+Terminal=false
+Icon=google-chrome
+Type=Application
+Categories=Network;WebBrowser;
+MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+Actions=new-window;new-private-window;
+
+[Desktop Action new-window]
+Name=Ventana nueva
+Exec=google-chrome-aso
+
+[Desktop Action new-private-window]
+Name=Ventana de incógnito
+Exec=google-chrome-aso --incognito
