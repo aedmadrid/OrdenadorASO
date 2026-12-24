@@ -3083,14 +3083,11 @@ static void draw_ui(SkCanvas *c, float W, float H) {
         fill_round(c, track_x, std::min(thumb_y, track_y + track_h - thumb_h), 3.0f, thumb_h, 1.5f, SkColorSetARGB(140, 255, 255, 255));
     }
 
-    // Pie de panel.
+    // Pie de panel: solo mensajes de estado (sin leyenda permanente).
     float fy = panel_y + panel_h - 14.0f;
     if (!g_ui.status.empty()) {
         draw_text(c, g_ui.status, px + panel_w / 2.0f, fy, 12.5f, g_ui.status_error ? COL_ROJO : COL_VERDE, 1,
                   panel_w - 48.0f);
-    } else {
-        draw_text(c, "Flechas navegar · Enter abrir/buscar/instalar · clic derecho opciones · Esc cerrar",
-                  px + panel_w / 2.0f, fy, 11.5f, SkColorSetARGB(125, 255, 255, 255), 1, panel_w - 48.0f);
     }
 
     // Menú contextual.

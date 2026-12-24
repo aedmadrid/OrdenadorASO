@@ -143,6 +143,8 @@ SESSION_SOCKET = Path(os.environ.get("ASO_SESSION_SOCKET", "/run/aso-roaming/ses
 KEY_FILE = Path(os.environ.get("ASO_CLUSTER_KEY_FILE", "/etc/aso-roaming/cluster.key"))
 NODE_ID = os.environ.get("ASO_NODE_ID") or socket.gethostname()
 PORT = int(os.environ.get("ASO_ROAMING_PORT", "8787"))
+GUEST_USER = "invitado"
+GUEST_PREPARED_AT = 0.0
 
 
 def now_iso() -> str:
@@ -561,8 +563,7 @@ def group_exists(name: str) -> bool:
         return False
 
 
-def create_linux_user(profile_id: str, username: str, display_name: str) -> str:
-    local_user = local_user_for(profile_id)
+def create_named_linux_user(local_user: str, username: str, display_name: str) -> str:
     home = home_of(local_user)
     if not user_exists(local_user):
         # Un userdel anterior pudo dejar el grupo privado huérfano.
@@ -591,6 +592,10 @@ def create_linux_user(profile_id: str, username: str, display_name: str) -> str:
     os.chmod(home, 0o700)
     ensure_home_ownership(local_user)
     return local_user
+
+
+def create_linux_user(profile_id: str, username: str, display_name: str) -> str:
+    return create_named_linux_user(local_user_for(profile_id), username, display_name)
 
 
 def ensure_home_ownership(local_user: str) -> None:
@@ -641,6 +646,74 @@ def purge_local(profile_id: str) -> None:
 
 
 # ── Cifrar/descifrar home y caducidad ───────────────────────────────────────
+
+# ── Sesión de invitado ───────────────────────────────────────────────────────
+
+def prepare_guest_session() -> dict[str, Any]:
+    global GUEST_PREPARED_AT
+    with LOCK:
+        # Cada entrada de invitado empieza limpia: sin home ni cuenta previos.
+        remove_linux_account(GUEST_USER)
+        create_named_linux_user(GUEST_USER, "Invitado", "Invitado")
+        GUEST_PREPARED_AT = time.monotonic()
+        log("cuenta de invitado preparada")
+        return {
+            "ok": True,
+            "local_user": GUEST_USER,
+            "home": str(home_of(GUEST_USER)),
+            "source": "guest",
+        }
+
+
+def guest_in_use() -> bool:
+    if not user_exists(GUEST_USER):
+        return False
+    try:
+        res = run(["loginctl", "list-sessions", "--no-legend"], timeout=3)
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 3 or parts[2] != GUEST_USER:
+                continue
+            sid = parts[0]
+            cls = run(["loginctl", "show-session", sid, "-p", "Class", "--value"], timeout=2).stdout.strip()
+            state = run(["loginctl", "show-session", sid, "-p", "State", "--value"], timeout=2).stdout.strip()
+            if cls == "user" and state in ("active", "closing", "online"):
+                return True
+        return False
+    except Exception:
+        # Ante la duda, no borrar mientras haya procesos de una sesión real.
+        try:
+            out = run(["ps", "-u", GUEST_USER, "-o", "comm="], timeout=2).stdout
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            return any(not ln.startswith("systemd") and not ln.startswith("(sd-pam)")
+                       and not ln.startswith("dbus-") for ln in lines)
+        except Exception:
+            return True
+
+
+def cleanup_guest_session() -> None:
+    with LOCK:
+        if user_exists(GUEST_USER) or home_of(GUEST_USER).exists():
+            remove_linux_account(GUEST_USER)
+            log("cuenta de invitado eliminada")
+
+
+def guest_worker() -> None:
+    """Retira la cuenta de invitado cuando ya no queda ninguna sesión suya."""
+    while True:
+        time.sleep(2.0)
+        try:
+            with LOCK:
+                prepared = GUEST_PREPARED_AT
+            if time.monotonic() - prepared < 20.0:
+                continue
+            if not (user_exists(GUEST_USER) or home_of(GUEST_USER).exists()):
+                continue
+            if not guest_in_use():
+                cleanup_guest_session()
+        except Exception as exc:  # noqa: BLE001
+            log(f"guest worker: {exc}")
+
 
 def seal_user(profile_id: str, force: bool = False) -> bool:
     """Cifra el home activo a archivo y borra home/usuario Linux."""
@@ -1424,6 +1497,8 @@ class ControlHandler(socketserver.StreamRequestHandler):
         action = req.get("action")
         if action == "prepare":
             res = prepare_session(str(req.get("profile_id", "")), str(req.get("username", "")), str(req.get("name", "")))
+        elif action == "guest_prepare":
+            res = prepare_guest_session()
         elif action == "gc":
             res = {"ok": True, "removed": gc()}
         elif action == "seal":
@@ -1491,9 +1566,21 @@ class SessionEndHandler(socketserver.StreamRequestHandler):
             pass
         with LOCK:
             meta = next((m for m in list_meta() if user_exists(m.get("local_user", "")) and pwd.getpwnam(m.get("local_user", "")).pw_uid == peer_uid), None)
+            guest_uid = None
+            if user_exists(GUEST_USER):
+                try:
+                    guest_uid = pwd.getpwnam(GUEST_USER).pw_uid
+                except KeyError:
+                    guest_uid = None
         if meta:
             seal_user(meta["profile_id"], force=True)
             log(f"sesión terminada: {meta['local_user']}")
+        elif guest_uid is not None and peer_uid == guest_uid:
+            log("sesión de invitado terminada; limpiando")
+            def _cleanup_guest_delayed() -> None:
+                time.sleep(1.0)
+                cleanup_guest_session()
+            threading.Thread(target=_cleanup_guest_delayed, daemon=True).start()
 
 
 class SessionEndServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -1519,8 +1606,17 @@ def serve() -> None:
     os.chmod(SESSION_SOCKET, 0o666)
     threading.Thread(target=ctl.serve_forever, daemon=True).start()
     threading.Thread(target=sess.serve_forever, daemon=True).start()
-    # Al arrancar, sellar cualquier home que haya quedado sin sesión activa.
-    threading.Thread(target=lambda: (time.sleep(2), seal_inactive()), daemon=True).start()
+    threading.Thread(target=guest_worker, daemon=True).start()
+    # Al arrancar, limpiar cualquier invitado colgado y sellar homes inactivos.
+    def _startup_cleanup() -> None:
+        time.sleep(2)
+        try:
+            cleanup_guest_session()
+        except Exception as exc:  # noqa: BLE001
+            log(f"no se pudo limpiar invitado: {exc}")
+        seal_inactive()
+
+    threading.Thread(target=_startup_cleanup, daemon=True).start()
     httpd = ThreadingHTTPServer(("0.0.0.0", PORT), PeerHandler)
     httpd.daemon_threads = True
     log(f"listo: node={NODE_ID} lan=:{PORT} control={CONTROL_SOCKET}")

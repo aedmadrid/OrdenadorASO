@@ -160,6 +160,9 @@ struct UI {
     bool wifi_focus = false;
     std::string hover_action;
 
+    // Acceso de invitado oculto: escribir «invitado».
+    bool guest_starting = false;
+
     // Apagado oculto: escribir «apagar» + Enter en el greeter.
     std::string power_buf;
     std::chrono::steady_clock::time_point power_last{};
@@ -795,6 +798,28 @@ static void confirm_shutdown() {
     mark_dirty();
 }
 
+static void start_guest_session() {
+    auto &u = g_ui;
+    if (u.guest_starting) return;
+    u.guest_starting = true;
+    u.power_buf.clear();
+    u.st.phase = "starting_session";
+    u.st.approved_name = "Invitado";
+    u.st.error.clear();
+    mark_dirty();
+    async_cmd(json{{"cmd", "guest_start"}}, 35, [](const json &res) {
+        auto &st = g_ui;
+        if (!res.is_object() || !res.value("ok", false)) {
+            st.guest_starting = false;
+            st.st.phase = "starting_session_error";
+            st.st.error = res.is_object()
+                                  ? res.value("error", std::string("No se pudo iniciar la sesión de invitado"))
+                                  : std::string("No se pudo iniciar la sesión de invitado");
+            mark_dirty();
+        }
+    });
+}
+
 static void do_action(const std::string &action) {
     auto &u = g_ui;
     if (action == "wifi_toggle") {
@@ -880,6 +905,10 @@ static void handle_key(SDL_Keycode sym, bool ctrl, bool alt, bool meta) {
             if (u.power_buf.size() > 24) u.power_buf.erase(0, u.power_buf.size() - 24);
             u.power_last = now;
             if (sym != SDLK_a) u.seq_count = 0;
+            if (u.power_buf.size() >= 8 &&
+                u.power_buf.compare(u.power_buf.size() - 8, 8, "invitado") == 0) {
+                start_guest_session();
+            }
             return;
         }
         if (enter) {
@@ -891,6 +920,10 @@ static void handle_key(SDL_Keycode sym, bool ctrl, bool alt, bool meta) {
             }
             if (u.power_buf == "apagar") {
                 open_shutdown_confirm();
+                return;
+            }
+            if (u.power_buf == "invitado") {
+                start_guest_session();
                 return;
             }
             if (u.wifi_focus) open_wifi_panel();

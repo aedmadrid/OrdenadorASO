@@ -211,6 +211,27 @@ def activate_user(user: dict[str, Any]) -> None:
     threading.Timer(0.9, lambda: os._exit(0)).start()
 
 
+def activate_guest() -> None:
+    with LOCK:
+        STATE["approved_user"] = {"name": "Invitado"}
+        STATE["phase"] = "starting_session"
+        STATE["error"] = ""
+    res = control_request({"action": "guest_prepare"}, timeout=60)
+    if not res.get("ok"):
+        raise RuntimeError(f"No se pudo preparar la sesión de invitado: {res.get('error', 'error')}")
+    local_user = str(res.get("local_user") or "invitado")
+    try:
+        launch_desktop(local_user)
+    except Exception as exc:
+        with LOCK:
+            STATE["phase"] = "starting_session_error"
+            STATE["error"] = f"No se pudo iniciar Cutefish: {exc}"
+        log(f"guest session error: {exc}")
+        raise RuntimeError(f"No se pudo iniciar Cutefish: {exc}") from exc
+    log(f"sesión de invitado lanzada para {local_user}")
+    threading.Timer(0.9, lambda: os._exit(0)).start()
+
+
 def qr_worker() -> None:
     """Hilo único que gestiona el ciclo de vida del QR sin bloquear el UI."""
     while True:
@@ -347,6 +368,17 @@ def handle_ui_request(req: dict[str, Any]) -> dict[str, Any]:
         if not mac:
             return {"ok": False, "error": "Dispositivo vacío"}
         return control_request({"action": "bt_pair", "mac": mac}, timeout=45)
+
+    # Acceso de invitado oculto: escribir «invitado» en el greeter.
+    if cmd == "guest_start":
+        try:
+            activate_guest()
+        except Exception as exc:
+            with LOCK:
+                STATE["phase"] = "starting_session_error"
+                STATE["error"] = str(exc)
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True}
 
     # Apagado oculto del greeter: detener el roaming y apagar.
     if cmd == "poweroff":
