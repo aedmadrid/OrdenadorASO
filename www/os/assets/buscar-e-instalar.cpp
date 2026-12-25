@@ -2547,7 +2547,10 @@ static void update_cutefish_glass(float Wl, float H, float canvas_scale) {
         cutefish_surface_blur_v1_set(g_cf_blur, g_search_surface, 0, 0, sw, sh, sr);
         // La cápsula se recorta con arcos circulares (el vidrio de Cutefish usa
         // squircle por defecto); el borde se dibuja en la superficie con Skia.
-        set_search_capsule_shape(g_search_surface, search_w, search_h);
+        // El shape va en píxeles de buffer (igual que el rectángulo del vidrio):
+        // si no se multiplica por factor, en pantallas escaladas queda más
+        // estrecha que el texto y lo recorta.
+        set_search_capsule_shape(g_search_surface, static_cast<float>(sw), static_cast<float>(sh));
         // Píldora de búsqueda: vidrio oscuro algo más tintado.
         set_glass_material(g_cf_blur, g_search_surface, 0.07, 0.72);
         cutefish_surface_blur_v1_set_glass_rim(g_cf_blur, g_search_surface, wl_fixed_from_double(0.0));
