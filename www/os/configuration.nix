@@ -259,6 +259,10 @@ in
     curl
     vim
     bluez
+    e2fsprogs
+    smartmontools
+    parted
+    dosfstools
     google-chrome
     apps.google-chrome-aso
     notion-electron

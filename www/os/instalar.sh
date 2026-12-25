@@ -10,6 +10,8 @@
 #   --disco /dev/XXX     disco a formatear (OBLIGATORIO; se borra todo)
 #   --nombre NOMBRE      hostname del PC (por defecto asolinux)
 #   --clave /ruta/key    copia esta cluster.key a /etc/aso-roaming/cluster.key
+#   --comprobar-sectores analiza los sectores (prueba destructiva) y marca los
+#                        dañados en los sistemas de archivos para no usarlos
 #   --si                 no pedir confirmación de borrado
 #
 # Particiona en GPT: ESP 512 MiB, raíz ext4 35 % (máx. 30 GiB) y /ASO ext4
@@ -21,6 +23,7 @@ DISK=""
 HOSTNAME_ARG="asolinux"
 CLUSTER_KEY_SRC=""
 ASSUME_YES=0
+CHECK_SECTORS=0
 REPO_TARBALL="${ASO_REPO_TARBALL:-https://github.com/aedmadrid/OrdenadorASO/archive/refs/heads/main.tar.gz}"
 MNT="/mnt"
 
@@ -32,8 +35,9 @@ while [ $# -gt 0 ]; do
     --disco) DISK="${2:-}"; shift 2 ;;
     --nombre) HOSTNAME_ARG="${2:-}"; shift 2 ;;
     --clave) CLUSTER_KEY_SRC="${2:-}"; shift 2 ;;
+    --comprobar-sectores) CHECK_SECTORS=1; shift ;;
     --si) ASSUME_YES=1; shift ;;
-    -h|--help) sed -n '1,25p' "$0"; exit 0 ;;
+    -h|--help) sed -n '1,28p' "$0"; exit 0 ;;
     *) die "opción desconocida: $1 (usa --help)" ;;
   esac
 done
@@ -90,10 +94,40 @@ else
 fi
 [ -b "$P1" ] && [ -b "$P2" ] && [ -b "$P3" ] || die "no se encontraron las particiones $P1/$P2/$P3"
 
-log "Formateando particiones..."
-mkfs.fat -F 32 -n ESP "$P1" >/dev/null
-mkfs.ext4 -F -L root "$P2" >/dev/null
-mkfs.ext4 -F -L ASO "$P3" >/dev/null
+if [ "$CHECK_SECTORS" -eq 1 ]; then
+  command -v badblocks >/dev/null || die "falta badblocks (paquete e2fsprogs)"
+  BB="$(mktemp -d /tmp/aso-badblocks.XXXXXX)"
+  log "Analizando sectores del disco (prueba destructiva; puede tardar mucho)..."
+  if command -v smartctl >/dev/null; then
+    smartctl -H -A "$DISK" > "$BB/smart.txt" 2>&1 || true
+    grep -E "SMART overall-health|Reallocated_Sector_Ct|Current_Pending_Sector|Offline_Uncorrectable|Power_On_Hours" "$BB/smart.txt" 2>/dev/null || true
+  fi
+  log "Comprobando la ESP (marcando sectores dañados)..."
+  mkfs.fat -F 32 -n ESP -c "$P1" >/dev/null
+  log "Comprobando la raíz (badblocks -b 4096 -wsv)..."
+  badblocks -b 4096 -wsv -o "$BB/root.txt" "$P2" || true
+  log "Comprobando /ASO (badblocks -b 4096 -wsv)..."
+  badblocks -b 4096 -wsv -o "$BB/aso.txt" "$P3" || true
+  ROOT_BAD="$(wc -l < "$BB/root.txt" 2>/dev/null || echo 0)"
+  ASO_BAD="$(wc -l < "$BB/aso.txt" 2>/dev/null || echo 0)"
+  log "Sectores dañados encontrados: raíz=$ROOT_BAD, /ASO=$ASO_BAD (se aislarán)"
+  if [ -s "$BB/root.txt" ]; then
+    mkfs.ext4 -F -L root -b 4096 -l "$BB/root.txt" "$P2" >/dev/null
+  else
+    mkfs.ext4 -F -L root "$P2" >/dev/null
+  fi
+  if [ -s "$BB/aso.txt" ]; then
+    mkfs.ext4 -F -L ASO -b 4096 -l "$BB/aso.txt" "$P3" >/dev/null
+  else
+    mkfs.ext4 -F -L ASO "$P3" >/dev/null
+  fi
+  rm -rf "$BB"
+else
+  log "Formateando particiones..."
+  mkfs.fat -F 32 -n ESP "$P1" >/dev/null
+  mkfs.ext4 -F -L root "$P2" >/dev/null
+  mkfs.ext4 -F -L ASO "$P3" >/dev/null
+fi
 
 log "Montando en $MNT..."
 mount "$P2" "$MNT"
