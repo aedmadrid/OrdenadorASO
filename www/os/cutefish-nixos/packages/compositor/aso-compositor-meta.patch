@@ -1,0 +1,331 @@
+diff --git a/src/accelerators/accelerator_actions.cpp b/src/accelerators/accelerator_actions.cpp
+index 795064c..dc36c35 100644
+--- a/src/accelerators/accelerator_actions.cpp
++++ b/src/accelerators/accelerator_actions.cpp
+@@ -14,8 +14,9 @@ namespace cutefish::accelerators {
+ 
+ namespace {
+ 
+-constexpr std::array<std::pair<AcceleratorAction, const char *>, 51> kActionNames = {{
++constexpr std::array<std::pair<AcceleratorAction, const char *>, 52> kActionNames = {{
+         {AcceleratorAction::ToggleAppList, "toggle-app-list"},
++        {AcceleratorAction::OpenSearch, "open-search"},
+         {AcceleratorAction::LockScreen, "lock-screen"},
+         {AcceleratorAction::CycleForwardMru, "cycle-forward-mru"},
+         {AcceleratorAction::CycleBackwardMru, "cycle-backward-mru"},
+diff --git a/src/accelerators/accelerator_actions.h b/src/accelerators/accelerator_actions.h
+index af4525c..6244d72 100644
+--- a/src/accelerators/accelerator_actions.h
++++ b/src/accelerators/accelerator_actions.h
+@@ -28,6 +28,7 @@ namespace cutefish::accelerators {
+ enum class AcceleratorAction : uint32_t {
+     // General.
+     ToggleAppList,
++    OpenSearch,
+     LockScreen,
+ 
+     // Windows.
+diff --git a/src/accelerators/accelerator_commands.cpp b/src/accelerators/accelerator_commands.cpp
+index 3564fa2..484ccc9 100644
+--- a/src/accelerators/accelerator_commands.cpp
++++ b/src/accelerators/accelerator_commands.cpp
+@@ -13,6 +13,11 @@
+ 
+ #include <chrono>
+ #include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
+ 
+ #include "accelerators/accelerator_delegate.h"
+ #include "display/display_manager.h"
+@@ -235,6 +240,25 @@ void toggleAppList(const CommandContext &context)
+     context.delegate->toggleAppList();
+ }
+ 
++void openSearch(const CommandContext &context)
++{
++    (void)context;
++    char path[128];
++    std::snprintf(path, sizeof(path), "/tmp/aso-buscar-%u.sock",
++                  static_cast<unsigned>(getuid()));
++    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0)
++        return;
++    sockaddr_un addr {};
++    addr.sun_family = AF_UNIX;
++    std::snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
++    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0) {
++        const char msg[] = "open\n";
++        (void)!::write(fd, msg, sizeof(msg) - 1);
++    }
++    ::close(fd);
++}
++
+ void takeScreenshot(const CommandContext &context, bool toClipboard)
+ {
+     context.delegate->takeScreenshot(toClipboard);
+diff --git a/src/accelerators/accelerator_commands.h b/src/accelerators/accelerator_commands.h
+index e33cb9d..3b596bd 100644
+--- a/src/accelerators/accelerator_commands.h
++++ b/src/accelerators/accelerator_commands.h
+@@ -78,6 +78,8 @@ void removeCurrentDesk(const CommandContext &context);
+ void toggleAssignToAllDesks(const CommandContext &context);
+ void lockScreen(const CommandContext &context);
+ void toggleAppList(const CommandContext &context);
++// Abre «Buscar e Instalar» (socket del lanzador) sin cerrarlo si ya está abierto.
++void openSearch(const CommandContext &context);
+ // Screen capture belongs to the shell; these only ask it.
+ void takeScreenshot(const CommandContext &context, bool toClipboard);
+ void takePartialScreenshot(const CommandContext &context, bool toClipboard);
+diff --git a/src/accelerators/accelerator_controller.cpp b/src/accelerators/accelerator_controller.cpp
+index 1b18ec3..51bbab3 100644
+--- a/src/accelerators/accelerator_controller.cpp
++++ b/src/accelerators/accelerator_controller.cpp
+@@ -161,6 +161,8 @@ bool AcceleratorController::canPerformAction(AcceleratorAction action,
+         return commands::canMoveActiveWindowBetweenDisplays(m_context);
+     case AcceleratorAction::ToggleAppList:
+         return canHandleToggleAppList(accelerator, m_launchpadStateMachine);
++    case AcceleratorAction::OpenSearch:
++        return true;
+     case AcceleratorAction::WindowCycleSnapLeft:
+     case AcceleratorAction::WindowCycleSnapRight:
+         return commands::canWindowSnap(m_context);
+@@ -242,6 +244,9 @@ void AcceleratorController::performAction(AcceleratorAction action, const Accele
+     case AcceleratorAction::ToggleAppList:
+         commands::toggleAppList(m_context);
+         break;
++    case AcceleratorAction::OpenSearch:
++        commands::openSearch(m_context);
++        break;
+     case AcceleratorAction::ToggleFullscreen:
+         commands::toggleFullscreen(m_context);
+         break;
+diff --git a/src/accelerators/accelerator_filter.cpp b/src/accelerators/accelerator_filter.cpp
+index 9c698b8..97e3225 100644
+--- a/src/accelerators/accelerator_filter.cpp
++++ b/src/accelerators/accelerator_filter.cpp
+@@ -11,12 +11,14 @@
+ 
+ #include "accelerators/accelerator_filter.h"
+ 
++#include <chrono>
+ #include <string>
+ 
+ #include <xkbcommon/xkbcommon.h>
+ 
+ #include "accelerators/accelerator_controller.h"
+ #include "core/logging.h"
++#include "core/main_loop.h"
+ #include "input/seat.h"
+ #include "input/xkb_tracker.h"
+ #include "wm/activation.h"
+@@ -29,6 +31,22 @@ namespace cutefish::accelerators {
+ 
+ namespace {
+ 
++constexpr std::chrono::milliseconds kMetaHoldDelay {600};
++constexpr std::chrono::milliseconds kMetaDoubleTapDelay {400};
++
++bool isMetaKeysym(uint32_t keysym)
++{
++    switch (keysym) {
++    case XKB_KEY_Super_L:
++    case XKB_KEY_Super_R:
++    case XKB_KEY_Meta_L:
++    case XKB_KEY_Meta_R:
++        return true;
++    default:
++        return false;
++    }
++}
++
+ // ash::AcceleratorController::IsSystemKey, with hardware media key handling on.
+ bool isSystemKey(xkb_keysym_t keysym)
+ {
+@@ -71,9 +89,16 @@ AcceleratorFilter::AcceleratorFilter(AcceleratorController *controller,
+     , m_windowManager(windowManager)
+     , m_windowCycle(windowCycle)
+     , m_next(next)
++    , m_repeatTimer(core::mainLoop())
++    , m_metaHoldTimer(core::mainLoop())
++    , m_metaTapTimer(core::mainLoop())
+ {
+     m_repeatTimer.setSingleShot(true);
+     m_repeatTimer.onTimeout = [this] { onRepeat(); };
++    m_metaHoldTimer.setSingleShot(true);
++    m_metaHoldTimer.onTimeout = [this] { onMetaHold(); };
++    m_metaTapTimer.setSingleShot(true);
++    m_metaTapTimer.onTimeout = [this] { onMetaSingleTap(); };
+ }
+ 
+ AcceleratorFilter::~AcceleratorFilter() = default;
+@@ -133,6 +158,14 @@ bool AcceleratorFilter::onPointerMotion(input::Timestamp timestamp, const base::
+ bool AcceleratorFilter::onPointerButton(input::Timestamp timestamp, const base::PointF &location,
+                                         uint32_t evdevButton, bool pressed)
+ {
++    if (pressed) {
++        if (m_metaDown) {
++            m_metaUsedInCombo = true;
++            m_metaHoldTimer.stop();
++        }
++        if (m_metaTapTimer.isActive())
++            m_metaTapTimer.stop();
++    }
+     m_controller->launchpadStateMachine()->onPointerButton(pressed);
+     if (pressed && m_windowCycle && m_windowCycle->onPointerButtonPressed(location))
+         return true;
+@@ -186,6 +219,33 @@ bool AcceleratorFilter::onKey(input::Timestamp timestamp, uint32_t evdevCode, bo
+     m_controller->history()->storeCurrentAccelerator(accelerator);
+     m_controller->launchpadStateMachine()->onKey(accelerator.keysym(), pressed);
+ 
++    const bool metaKey = isMetaKeysym(accelerator.keysym());
++    if (metaKey && !m_controller->shouldPreventProcessingAccelerators()) {
++        if (pressed) {
++            if (!m_metaDown) {
++                const uint32_t otherModifiers = accelerator.modifiers() & ~MetaDown;
++                onMetaPress(otherModifiers != 0);
++            }
++            return true;
++        }
++        if (m_metaDown) {
++            const bool combo = m_metaUsedInCombo || m_metaLongFired;
++            const bool cycling = m_windowCycle && m_windowCycle->isCycling();
++            onMetaRelease(cycling);
++            // Un combo (p. ej. Meta+Tab) deja seguir el release para que el
++            // selector de ventanas se complete; un toque/larga se consume.
++            if (!(combo && cycling))
++                return true;
++        }
++    } else if (!metaKey && pressed) {
++        if (m_metaDown) {
++            m_metaUsedInCombo = true;
++            m_metaHoldTimer.stop();
++        }
++        if (m_metaTapTimer.isActive())
++            m_metaTapTimer.stop();
++    }
++
+     // The way out of a window holding the pointer or the shortcuts; checked
+     // before an inhibitor could hand the key to it.
+     input::Seat *seat = m_windowManager ? m_windowManager->seat() : nullptr;
+@@ -219,6 +279,66 @@ bool AcceleratorFilter::onKey(input::Timestamp timestamp, uint32_t evdevCode, bo
+     return m_next && m_next->onKey(timestamp, evdevCode, pressed);
+ }
+ 
++void AcceleratorFilter::onMetaPress(bool otherModifiers)
++{
++    m_metaDown = true;
++    m_metaLongFired = false;
++    m_metaUsedInCombo = otherModifiers;
++    m_metaDoublePending = false;
++    if (m_metaTapTimer.isActive()) {
++        m_metaTapTimer.stop();
++        if (!otherModifiers)
++            m_metaDoublePending = true;
++    }
++    m_metaHoldTimer.stop();
++    if (!m_metaUsedInCombo)
++        m_metaHoldTimer.start(kMetaHoldDelay);
++}
++
++void AcceleratorFilter::onMetaRelease(bool cycling)
++{
++    (void)cycling;
++    m_metaDown = false;
++    m_metaHoldTimer.stop();
++    if (m_metaLongFired) {
++        m_metaLongFired = false;
++        m_metaUsedInCombo = false;
++        m_metaDoublePending = false;
++        return;
++    }
++    if (!m_metaUsedInCombo) {
++        if (m_metaDoublePending) {
++            m_metaDoublePending = false;
++            onMetaDoubleTap();
++        } else {
++            m_metaTapTimer.start(kMetaDoubleTapDelay);
++        }
++    }
++    m_metaUsedInCombo = false;
++    m_metaDoublePending = false;
++}
++
++void AcceleratorFilter::onMetaHold()
++{
++    if (!m_metaDown || m_metaUsedInCombo || m_metaLongFired)
++        return;
++    m_metaLongFired = true;
++    m_metaDoublePending = false;
++    m_controller->performActionWithoutKey(AcceleratorAction::OpenSearch);
++}
++
++void AcceleratorFilter::onMetaSingleTap()
++{
++    if (m_metaDown)
++        return;
++    m_controller->performActionWithoutKey(AcceleratorAction::ToggleShowDesktop);
++}
++
++void AcceleratorFilter::onMetaDoubleTap()
++{
++    m_controller->performActionWithoutKey(AcceleratorAction::ToggleOverview);
++}
++
+ bool AcceleratorFilter::onSecureKey(input::Timestamp, uint32_t evdevCode, bool pressed)
+ {
+     // Only the system keys: the history, the launchpad and the window cycle
+diff --git a/src/accelerators/accelerator_filter.h b/src/accelerators/accelerator_filter.h
+index 302f1ad..c6c32d6 100644
+--- a/src/accelerators/accelerator_filter.h
++++ b/src/accelerators/accelerator_filter.h
+@@ -81,6 +81,14 @@ private:
+     void stopRepeat();
+     void onRepeat();
+ 
++    // ASOLinux: Meta solo (toque simple = escritorio, doble = overview,
++    // mantener = abrir Buscar e Instalar).
++    void onMetaPress(bool otherModifiers);
++    void onMetaRelease(bool cycling);
++    void onMetaHold();
++    void onMetaSingleTap();
++    void onMetaDoubleTap();
++
+     AcceleratorController *m_controller = nullptr;
+     const input::XkbTracker *m_xkb = nullptr;
+     // What the accelerator that started the window cycle held besides Shift.
+@@ -92,6 +100,13 @@ private:
+     input::KeyRepeatSettings m_repeatSettings;
+     base::Timer m_repeatTimer;
+     Accelerator m_repeatAccelerator;
++
++    base::Timer m_metaHoldTimer;
++    base::Timer m_metaTapTimer;
++    bool m_metaDown = false;
++    bool m_metaLongFired = false;
++    bool m_metaUsedInCombo = false;
++    bool m_metaDoublePending = false;
+ };
+ 
+ } // namespace cutefish::accelerators
+diff --git a/src/accelerators/accelerator_table.h b/src/accelerators/accelerator_table.h
+index ae6f1f1..670575a 100644
+--- a/src/accelerators/accelerator_table.h
++++ b/src/accelerators/accelerator_table.h
+@@ -44,10 +44,10 @@ struct AcceleratorData {
+ // Everything else: handled before the focused window unless it is fullscreen,
+ // since without a key-ack extension there is no post-target pass.
+ //
+-// As in Ash, a lone Meta opens the launchpad on release; the
+-// AcceleratorLaunchpadStateMachine keeps Meta+L from doing it as well.
++// ASOLinux: una pulsación de Meta muestra el escritorio, dos abren el
++// Mission Control (overview) y mantenerlo pulsado abre «Buscar e Instalar».
++// Lo gestiona AcceleratorFilter; aquí no hay atajo por defecto para Meta solo.
+ inline constexpr auto kAcceleratorData = std::to_array<AcceleratorData>({
+-        {false, XKB_KEY_Super_L, NoModifier, AcceleratorAction::ToggleAppList},
+         {true, XKB_KEY_l, MetaDown, AcceleratorAction::LockScreen},
+ 
+         // Window management.

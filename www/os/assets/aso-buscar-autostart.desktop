@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Buscar e Instalar (fondo)
-Comment=Escucha Super+Espacio para abrir Buscar e Instalar
+Comment=Escucha Win/Cmd+Espacio y la pulsación larga de Win/Cmd para abrir Buscar e Instalar
 Exec=buscar-e-instalar --daemon
 X-GNOME-Autostart-enabled=true
 NoDisplay=true

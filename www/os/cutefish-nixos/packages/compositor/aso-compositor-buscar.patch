@@ -1,0 +1,115 @@
+diff --git a/src/core/compositor_shell.cpp b/src/core/compositor_shell.cpp
+index 4b79e8d..e011be5 100644
+--- a/src/core/compositor_shell.cpp
++++ b/src/core/compositor_shell.cpp
+@@ -817,17 +817,7 @@ void CompositorShell::initShell()
+     auto *notifications = m_shell->addComponent(std::make_unique<shell::NotificationUi>(
+             m_shell.get(), std::make_unique<shell::Notifications>(environment.bus, m_shell->applications(),
+                                                                   &m_shell->tasks())));
+-    auto launchpad = std::make_unique<shell::Launchpad>(environment.bus, m_shell->tasks(), m_shell->launcher(),
+-                                                        dockService, preferencesFile("shell"));
+-    shell::Launchpad *launchpadService = launchpad.get();
+-    m_shell->addComponent(std::make_unique<shell::LaunchpadWindow>(m_shell.get(), std::move(launchpad),
+-                                                                   dockService, wallpaper));
+-    // The dock and the accelerators reach the launchpad directly.
+-    dockService->applications().hideLaunchpad = [launchpadService] { launchpadService->hide(); };
+-    dockService->applications().toggleLaunchpad = [launchpadService] { launchpadService->toggle(); };
+-    dockService->minimizedWindows().hideLaunchpad = [launchpadService] { launchpadService->hide(); };
+-    if (m_acceleratorDelegate)
+-        m_acceleratorDelegate->launchpadToggle = [launchpadService] { launchpadService->toggle(); };
++    // ASOLinux: sin launchpad de Cutefish; «Buscar e Instalar» ocupa su lugar.
+     auto menuBar = std::make_unique<shell::MenuBar>(
+             environment.bus, environment.bus ? base::dbus::Connection::system(mainLoop()) : nullptr,
+             &m_shell->tasks(), preferencesFile("shell"));
+@@ -872,7 +862,6 @@ void CompositorShell::initShell()
+         screenshot->registerService();
+         secrets->start();
+         notifications->registerServices();
+-        launchpadService->registerService();
+         menuBarService->registerServices();
+     }
+ }
+diff --git a/src/shell/dock/dock_model.cpp b/src/shell/dock/dock_model.cpp
+index 435d471..47780c3 100644
+--- a/src/shell/dock/dock_model.cpp
++++ b/src/shell/dock/dock_model.cpp
+@@ -236,6 +236,13 @@ void DockModel::clicked(const std::string &id)
+     if (item->id != kLaunchpadId && hideLaunchpad)
+         hideLaunchpad();
+ 
++    // ASOLinux: «Buscar e Instalar» siempre abre/alterna el buscador aunque
++    // el modelo conserve una ventana antigua del overlay.
++    if (item->id == "buscar-e-instalar") {
++        openNewInstance(item->id);
++        return;
++    }
++
+     if (item->windows.empty()) {
+         // A pinned application that is not running starts.
+         openNewInstance(item->id);
+@@ -359,7 +366,7 @@ bool DockModel::openNewInstance(const std::string &id)
+ void DockModel::quit(const std::string &id)
+ {
+     DockItem *item = findById(id);
+-    if (!item)
++    if (!item || item->fixed)
+         return;
+ 
+     // Running without a window, it quits itself.
+@@ -615,6 +622,20 @@ void DockModel::loadPins(const std::optional<std::vector<std::string>> &saved)
+     }
+     items.insert(items.begin() + std::min<size_t>(1, items.size()), std::move(launchpad));
+ 
++    // ASOLinux: sin launchpad de Cutefish. «Buscar e Instalar» ocupa su lugar
++    // (segunda posición del dock), siempre abierto y fijo como Finder.
++    items.erase(std::remove_if(items.begin(), items.end(), [](const auto &item) {
++        return item->id == DockModel::kLaunchpadId || item->id == "buscar-e-instalar";
++    }), items.end());
++    if (const DesktopEntryPtr entry = m_applications.byId("buscar-e-instalar")) {
++        auto search = std::make_unique<DockItem>();
++        updateFromEntry(search.get(), *entry);
++        search->isPinned = true;
++        search->fixed = true;
++        search->running = true;
++        items.insert(items.begin() + std::min<size_t>(1, items.size()), std::move(search));
++    }
++
+     const int first = count();
+     const int added = int(items.size());
+     for (auto &item : items)
+@@ -704,7 +725,17 @@ void DockModel::syncApplication(const std::string &application)
+     const bool runsWithoutWindows = windows.empty() && m_running && m_running->showsInDock(application);
+ 
+     if (windows.empty() && !runsWithoutWindows) {
+-        if (!item || item->fixed)
++        if (item && item->fixed) {
++            // Limpiar la ventana antigua del overlay fijo (si no, el clic
++            // intentaría activar una ventana que ya no existe).
++            item->windows.clear();
++            item->currentActive = 0;
++            item->isActive = false;
++            item->running = item->id == "buscar-e-instalar";
++            changed(item);
++            return;
++        }
++        if (!item)
+             return;
+         if (item->isPinned) {
+             item->windows.clear();
+diff --git a/src/shell/dock/dock_window.cpp b/src/shell/dock/dock_window.cpp
+index e61f07f..2803935 100644
+--- a/src/shell/dock/dock_window.cpp
++++ b/src/shell/dock/dock_window.cpp
+@@ -1434,9 +1434,10 @@ void DockWindow::iconMenuRequested(DockIcon *icon)
+                 pinned ? model.unPin(id) : model.pin(id);
+             });
+         }
+-        if (!item.running)
++        if (!item.running || id == "buscar-e-instalar")
+             menu->addItem(tr("Open"), [&model, id] { model.openNewInstance(id); });
+-        if (item.running)
++        // ASOLinux: «Buscar e Instalar» no se puede cerrar.
++        if (item.running && id != "buscar-e-instalar")
+             menu->addItem(tr("Quit"), [&model, id] { model.quit(id); });
+         break;
+     }

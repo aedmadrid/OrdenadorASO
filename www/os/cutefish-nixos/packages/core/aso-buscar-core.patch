@@ -1,0 +1,63 @@
+diff --git a/session/autostartentries.cpp b/session/autostartentries.cpp
+index 92e0f74..5708613 100644
+--- a/session/autostartentries.cpp
++++ b/session/autostartentries.cpp
+@@ -38,7 +38,8 @@ static bool isExecutableFile(const std::string& path)
+ bool isStartedBySession(const std::string& executable)
+ {
+     static const char* const programs[] = {"cutefish-services", "cutefish-appruntime", "cutefish-filemanager",
+-                                           "cutefish-compositor", "cutefish-polkit-agent", "xdg-user-dirs-update"};
++                                           "cutefish-compositor", "cutefish-polkit-agent", "xdg-user-dirs-update",
++                                           "buscar-e-instalar"};
+     return std::find(std::begin(programs), std::end(programs), executable) != std::end(programs);
+ }
+ 
+diff --git a/session/processmanager.cpp b/session/processmanager.cpp
+index e0963d2..21397aa 100644
+--- a/session/processmanager.cpp
++++ b/session/processmanager.cpp
+@@ -458,9 +458,14 @@ void ProcessManager::startDaemonProcess()
+     // before anything that may want to launch one.
+     startCoreProcess("cutefish-appruntime");
+     startCoreProcess("cutefish-services");
++    // ASOLinux: «Buscar e Instalar» queda residente como Finder y se relanza
++    // siempre que se detenga mientras dure la sesión.
++    startCoreProcess("buscar-e-instalar", {"--daemon"}, 1000000);
+ }
+ 
+-void ProcessManager::startCoreProcess(const std::string &program, const std::vector<std::string> &arguments)
++void ProcessManager::startCoreProcess(const std::string &program,
++                                      const std::vector<std::string> &arguments,
++                                      int maxRestarts)
+ {
+     if (m_loggingOut)
+         return;
+@@ -470,9 +475,11 @@ void ProcessManager::startCoreProcess(const std::string &program, const std::vec
+     if (!process) {
+         process = std::make_unique<base::Process>();
+         process->setOutputForwarded(true);
+-        restart = std::make_unique<RestartPolicy>(program, [this, program, arguments] {
+-            startCoreProcess(program, arguments);
+-        });
++        RestartPolicy::Limits limits;
++        limits.maxRestarts = maxRestarts;
++        restart = std::make_unique<RestartPolicy>(program, [this, program, arguments, maxRestarts] {
++            startCoreProcess(program, arguments, maxRestarts);
++        }, limits);
+         RestartPolicy *policy = restart.get();
+         process->onFinished = [policy](int code, bool crashed) {
+             policy->exited(code, crashed);
+diff --git a/session/processmanager.h b/session/processmanager.h
+index 085c9ce..b2dec1d 100644
+--- a/session/processmanager.h
++++ b/session/processmanager.h
+@@ -64,7 +64,8 @@ private:
+     void startShell();
+     void onShellFinished(int code, bool crashed);
+     // Started once and restarted by the same bounded rule as the shell.
+-    void startCoreProcess(const std::string& program, const std::vector<std::string>& arguments = {});
++    void startCoreProcess(const std::string& program, const std::vector<std::string>& arguments = {},
++                          int maxRestarts = 5);
+     void stopRestarts();
+     void stopShellAndDaemons();
+     void stopProcesses(std::map<std::string, std::unique_ptr<cutefish::base::Process>>& processes);

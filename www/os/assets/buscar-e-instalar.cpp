@@ -8,7 +8,8 @@
 // un divisor y descargas con «instalar y abrir» o «solo instalar».
 //
 // Permanece residente en segundo plano escuchando en /tmp/aso-buscar-<uid>.sock
-// (lo abre/cierra Win/Cmd+Espacio a través de aso-hotkey).
+// (lo abre/cierra Win/Cmd+Espacio y la pulsación larga de Win/Cmd). Compatible
+// con pantalla táctil: toque, arrastre, deslizamiento y pulsación larga.
 
 #include <SDL3/SDL.h>
 #include <wayland-client.h>
@@ -216,6 +217,19 @@ struct UI {
     float drag_x = 0.0f, drag_y = 0.0f;
     int drag_target_idx = -1;
     bool drag_insert_after = false;
+
+    // Táctil: toque = clic, arrastre = mover apps de arriba, deslizar = scroll,
+    // pulsación larga = menú contextual.
+    bool touch_active = false;
+    SDL_FingerID touch_id = 0;
+    float touch_start_x = 0.0f, touch_start_y = 0.0f;
+    float touch_last_x = 0.0f, touch_last_y = 0.0f;
+    float touch_scroll_acc = 0.0f;
+    std::chrono::steady_clock::time_point touch_start_time{};
+    bool touch_moved = false;
+    bool touch_dragging = false;
+    bool touch_long = false;
+    bool touch_top_shelf = false;
 };
 
 struct Hit {
@@ -1615,8 +1629,9 @@ static void refresh_results() {
             }
             return false;
         };
-        // Prioridad: app/archivo real; si no hay, primer autocompletado; luego IA.
-        if (!pick(0) && !pick(1) && !pick(2)) {
+        // Prioridad: app/archivo real; si no hay, la IA (cuando la pregunta
+        // tiene más de 3 palabras); luego el primer autocompletado.
+        if (!pick(0) && !pick(2) && !pick(1)) {
             for (size_t i = 0; i < g_ui.results.size(); ++i) {
                 if (g_ui.results[i].type != RES_DIVIDER) { g_ui.selected = static_cast<int>(i); break; }
             }
@@ -2552,6 +2567,7 @@ static bool ensure_sdl() {
         SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_ALLOW_LIBDECOR, "0");
     }
     SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return false;
@@ -2593,6 +2609,10 @@ static void launcher_show() {
     g_ui.drag_idx = -1;
     g_ui.drag_active = false;
     g_ui.drag_target_idx = -1;
+    g_ui.touch_active = false;
+    g_ui.touch_moved = false;
+    g_ui.touch_dragging = false;
+    g_ui.touch_long = false;
     load_catalog();
     ensure_all_web_apps();
     clear_suggestions();
@@ -2985,6 +3005,112 @@ static void right_click_at(float lx, float ly) {
     mark_dirty();
 }
 
+static bool hit_is_top_shelf(float lx, float ly) {
+    for (auto it = g_hits.rbegin(); it != g_hits.rend(); ++it) {
+        if (lx >= it->x && lx <= it->x + it->w && ly >= it->y && ly <= it->y + it->h) {
+            if (it->action.rfind("row:", 0) != 0) return false;
+            int idx = std::atoi(it->action.substr(4).c_str());
+            return idx >= 0 && idx < static_cast<int>(g_ui.results.size()) &&
+                   g_ui.results[static_cast<size_t>(idx)].top_shelf;
+        }
+    }
+    return false;
+}
+
+static void touch_reset() {
+    auto &u = g_ui;
+    u.touch_active = false;
+    u.touch_id = 0;
+    u.touch_moved = false;
+    u.touch_dragging = false;
+    u.touch_long = false;
+    u.touch_top_shelf = false;
+    u.touch_scroll_acc = 0.0f;
+}
+
+static void touch_finger_down(const SDL_TouchFingerEvent &tf, float lx, float ly) {
+    auto &u = g_ui;
+    if (u.touch_active) return;
+    u.touch_active = true;
+    u.touch_id = tf.fingerID;
+    u.touch_start_x = u.touch_last_x = lx;
+    u.touch_start_y = u.touch_last_y = ly;
+    u.touch_scroll_acc = 0.0f;
+    u.touch_start_time = std::chrono::steady_clock::now();
+    u.touch_moved = false;
+    u.touch_dragging = false;
+    u.touch_long = false;
+    u.touch_top_shelf = hit_is_top_shelf(lx, ly);
+    fill_hover(lx, ly);
+}
+
+static void touch_finger_motion(const SDL_TouchFingerEvent &tf, float lx, float ly) {
+    auto &u = g_ui;
+    if (!u.touch_active || tf.fingerID != u.touch_id || u.touch_long) return;
+    const float dx = lx - u.touch_start_x;
+    const float dy = ly - u.touch_start_y;
+    if (!u.touch_moved) {
+        if (dx * dx + dy * dy < 100.0f) return;
+        u.touch_moved = true;
+        if (u.touch_top_shelf && !u.ctx_open) {
+            click_at(u.touch_start_x, u.touch_start_y);
+            u.touch_dragging = true;
+            drag_motion(lx, ly);
+            u.touch_last_x = lx;
+            u.touch_last_y = ly;
+            return;
+        }
+    }
+    if (u.touch_dragging) {
+        drag_motion(lx, ly);
+    } else if (!u.ctx_open) {
+        // Deslizar hacia arriba avanza filas; hacia abajo retrocede.
+        u.touch_scroll_acc += u.touch_last_y - ly;
+        const float step = 52.0f;
+        while (u.touch_scroll_acc >= step) {
+            grid_move(0, 1);
+            u.touch_scroll_acc -= step;
+        }
+        while (u.touch_scroll_acc <= -step) {
+            grid_move(0, -1);
+            u.touch_scroll_acc += step;
+        }
+    }
+    u.touch_last_x = lx;
+    u.touch_last_y = ly;
+    fill_hover(lx, ly);
+}
+
+static void touch_finger_up(const SDL_TouchFingerEvent &tf, float lx, float ly) {
+    auto &u = g_ui;
+    if (!u.touch_active || tf.fingerID != u.touch_id) return;
+    const bool moved = u.touch_moved;
+    const bool dragging = u.touch_dragging;
+    const bool long_press = u.touch_long;
+    const float sx = u.touch_start_x, sy = u.touch_start_y;
+    if (dragging) {
+        drag_motion(lx, ly);
+        mouse_up(lx, ly);
+    } else if (!moved && !long_press) {
+        click_at(sx, sy);
+        mouse_up(sx, sy);
+    }
+    touch_reset();
+    mark_dirty();
+}
+
+static void touch_finger_cancel(const SDL_TouchFingerEvent &tf) {
+    auto &u = g_ui;
+    if (!u.touch_active || tf.fingerID != u.touch_id) return;
+    if (u.drag_idx >= 0) {
+        u.drag_idx = -1;
+        u.drag_active = false;
+        u.drag_target_idx = -1;
+    }
+    touch_reset();
+    mark_dirty();
+}
+
 // ── Dibujo ───────────────────────────────────────────────────────────────────
 
 static void add_hit(float x, float y, float w, float h, const std::string &action) {
@@ -3006,12 +3132,21 @@ static void draw_search_bar(SkCanvas *c, float W, float H, bool glass) {
     ip.setColor(SkColorSetARGB(185, 235, 238, 244));
     ip.setStyle(SkPaint::kStroke_Style);
     ip.setStrokeWidth(2.4f);
-    c->drawCircle(38.0f, 31.0f, 8.0f, ip);
-    c->drawLine(44.0f, 37.0f, 50.0f, 43.0f, ip);
     if (g_ui.query.empty()) {
-        draw_text(c, "Busca apps, archivos, en internet o pregunta", 68.0f, 41.0f, 20.0f,
-                  SkColorSetARGB(195, 235, 238, 244), 0, W - 100.0f);
+        // Placeholder centrado: icono + texto forman un grupo centrado en la cápsula.
+        const char *ph = "Busca apps, archivos, en internet o pregunta";
+        const float tw = measure_text(ph, 20.0f, false);
+        const float icon_w = 20.0f;
+        const float gap = 14.0f;
+        const float group_x = std::max(18.0f, (W - (icon_w + gap + tw)) / 2.0f);
+        const float ix = group_x + 8.0f;
+        c->drawCircle(ix, 31.0f, 8.0f, ip);
+        c->drawLine(ix + 6.0f, 37.0f, ix + 12.0f, 43.0f, ip);
+        draw_text(c, ph, group_x + icon_w + gap, 41.0f, 20.0f,
+                  SkColorSetARGB(195, 235, 238, 244), 0, W - group_x - 18.0f);
     } else {
+        c->drawCircle(38.0f, 31.0f, 8.0f, ip);
+        c->drawLine(44.0f, 37.0f, 50.0f, 43.0f, ip);
         draw_text(c, g_ui.query, 68.0f, 41.0f, 22.0f, COL_BLANCO, 0, W - 100.0f);
         float qw = measure_text(g_ui.query, 22.0f, false);
         float caret_x = std::min(W - 28.0f, 70.0f + qw + 2.0f);
@@ -3374,7 +3509,7 @@ static std::string make_ui_socket_path() {
     return "/tmp/aso-buscar-ui-" + std::to_string(getuid()) + ".sock";
 }
 
-static bool socket_try_notify(const std::string &path, bool send_toggle) {
+static bool socket_send_text(const std::string &path, const char *msg) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
     struct sockaddr_un addr {};
@@ -3384,12 +3519,13 @@ static bool socket_try_notify(const std::string &path, bool send_toggle) {
         close(fd);
         return false;
     }
-    if (send_toggle) {
-        const char msg[] = "toggle\n";
-        (void)!write(fd, msg, sizeof(msg) - 1);
-    }
+    if (msg && *msg) (void)!write(fd, msg, std::strlen(msg));
     close(fd);
     return true;
+}
+
+static bool socket_try_notify(const std::string &path, bool send_toggle) {
+    return socket_send_text(path, send_toggle ? "toggle\n" : nullptr);
 }
 
 static bool setup_socket_at(const std::string &path) {
@@ -3406,20 +3542,21 @@ static bool setup_socket_at(const std::string &path) {
     return true;
 }
 
-static bool drain_socket_events() {
-    bool toggled = false;
-    if (g_sock_fd < 0) return false;
+static int drain_socket_events() {
+    int actions = 0; // 1 = toggle, 2 = open (mostrar sin cerrar si ya está abierto)
+    if (g_sock_fd < 0) return 0;
     for (;;) {
         int c = accept4(g_sock_fd, nullptr, nullptr, SOCK_CLOEXEC);
         if (c < 0) break;
         char buf[64] = {0};
         ssize_t n = read(c, buf, sizeof(buf) - 1);
         close(c);
-        if (n > 0 && std::string(buf, static_cast<size_t>(n)).find("toggle") != std::string::npos) {
-            toggled = true;
-        }
+        if (n <= 0) continue;
+        std::string msg(buf, static_cast<size_t>(n));
+        if (msg.find("toggle") != std::string::npos) actions |= 1;
+        else if (msg.find("open") != std::string::npos) actions |= 2;
     }
-    return toggled;
+    return actions;
 }
 
 // Demonio ligero: solo escucha el atajo y lanza/cierra el proceso de UI, que
@@ -3443,15 +3580,19 @@ static int run_daemon() {
         poll(&pfd, 1, 250);
         if (!(pfd.revents & POLLIN)) continue;
         bool toggled = false;
+        bool opened = false;
         for (;;) {
             int c = accept4(g_sock_fd, nullptr, nullptr, SOCK_CLOEXEC);
             if (c < 0) break;
             char buf[64] = {0};
             ssize_t n = read(c, buf, sizeof(buf) - 1);
             close(c);
-            if (n > 0 && std::string(buf, static_cast<size_t>(n)).find("toggle") != std::string::npos) toggled = true;
+            if (n <= 0) continue;
+            std::string msg(buf, static_cast<size_t>(n));
+            if (msg.find("toggle") != std::string::npos) toggled = true;
+            else if (msg.find("open") != std::string::npos) opened = true;
         }
-        if (!toggled || g_quit.load()) continue;
+        if ((!toggled && !opened) || g_quit.load()) continue;
         bool alive = false;
         if (child > 0) {
             int st = 0;
@@ -3460,10 +3601,11 @@ static int run_daemon() {
             else alive = true;
         }
         if (alive) {
-            if (!socket_try_notify(ui_sock, true)) {
+            if (toggled && !socket_send_text(ui_sock, "toggle\n")) {
                 kill(child, SIGTERM);
                 child = -1;
             }
+            // Si solo se pide «open» y ya está abierto, se deja tal cual.
             continue;
         }
         unlink(ui_sock.c_str());
@@ -3576,9 +3718,11 @@ static int run_ui(bool foreground) {
     while (!g_quit.load()) {
         struct pollfd pfd { g_sock_fd, POLLIN, 0 };
         poll(&pfd, 1, 8);
-        if (drain_socket_events()) {
+        const int sock_actions = drain_socket_events();
+        if (sock_actions) {
+            if (sock_actions & 1) toggle_launcher();
+            else if ((sock_actions & 2) && !g_ui.visible) launcher_show();
             if (g_quit.load()) break;
-            toggle_launcher();
         }
         if (g_quit.load()) break;
 
@@ -3607,6 +3751,23 @@ static int run_ui(bool foreground) {
 
         if (!g_ui.visible) break;
         if (!g_ren || !g_win) continue;
+
+        if (g_ui.touch_active && !g_ui.touch_moved && !g_ui.touch_long && !g_ui.ctx_open &&
+            std::chrono::steady_clock::now() - g_ui.touch_start_time >= std::chrono::milliseconds(550)) {
+            g_ui.touch_long = true;
+            right_click_at(g_ui.touch_start_x, g_ui.touch_start_y);
+            mark_dirty();
+        }
+
+        auto touch_logical = [&](const SDL_TouchFingerEvent &tf, float &lx, float &ly) {
+            int ow = 0, oh = 0;
+            SDL_GetCurrentRenderOutputSize(g_ren, &ow, &oh);
+            if (ow <= 0 || oh <= 0) SDL_GetWindowSize(g_win, &ow, &oh);
+            if (ow <= 0 || oh <= 0) { ow = 1280; oh = 800; }
+            float scale = static_cast<float>(std::max(1, oh)) / 800.0f;
+            lx = static_cast<float>(tf.x) * (static_cast<float>(ow) / scale);
+            ly = static_cast<float>(tf.y) * 800.0f;
+        };
 
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
@@ -3645,6 +3806,21 @@ static int run_ui(bool foreground) {
                 if (g_ui.ctx_open) continue;
                 if (ev.wheel.y > 0) grid_move(0, -1);
                 else if (ev.wheel.y < 0) grid_move(0, 1);
+            } else if (ev.type == SDL_EVENT_FINGER_DOWN) {
+                float lx = 0.0f, ly = 0.0f;
+                touch_logical(ev.tfinger, lx, ly);
+                touch_finger_down(ev.tfinger, lx, ly);
+                mark_dirty();
+            } else if (ev.type == SDL_EVENT_FINGER_MOTION) {
+                float lx = 0.0f, ly = 0.0f;
+                touch_logical(ev.tfinger, lx, ly);
+                touch_finger_motion(ev.tfinger, lx, ly);
+            } else if (ev.type == SDL_EVENT_FINGER_UP) {
+                float lx = 0.0f, ly = 0.0f;
+                touch_logical(ev.tfinger, lx, ly);
+                touch_finger_up(ev.tfinger, lx, ly);
+            } else if (ev.type == SDL_EVENT_FINGER_CANCELED) {
+                touch_finger_cancel(ev.tfinger);
             }
         }
         if (!g_ui.visible || !g_ren) break;
