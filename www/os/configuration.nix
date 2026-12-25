@@ -12,6 +12,7 @@ in
 {
   imports = [
     ./hardware-configuration.nix
+    ./aso-refind.nix
   ];
 
   # Menos escrituras innecesarias de atime en discos lentos (sin discard
@@ -25,10 +26,14 @@ in
 
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
 
-  # Cargador de arranque.
+  # Cargador de arranque: systemd-boot mantiene las entradas/kernels en la ESP
+  # y rEFInd (aso-refind.nix) es el gestor por defecto, oculto, que arranca
+  # automáticamente la última opción tras 1 minuto. Su refind.conf es editable.
   boot.loader.systemd-boot.enable = true;
   boot.loader.systemd-boot.configurationLimit = 2;
   boot.loader.efi.canTouchEfiVariables = true;
+  aso.refind.enable = true;
+  aso.refind.generationsLimit = 2;
 
   # Cambia el hostname en cada PC (se muestra en ASO.app al confirmar el QR).
   networking.hostName = "asolinux";
@@ -249,13 +254,14 @@ in
   environment.etc."aso-buscar/apps.json".source = ./assets/buscar-apps.json;
   environment.etc."aso-buscar/icons".source = ./assets/buscar-icons;
 
-  # Arranque automático de «Buscar e Instalar» en segundo plano (Win/Cmd+Espacio).
+  # Arranque automático de «Buscar e Instalar» en segundo plano (Win/Cmd+Espacio y pulsación larga).
   environment.etc."xdg/autostart/aso-buscar-autostart.desktop".source =
     ./assets/aso-buscar-autostart.desktop;
 
   # Atajo global Win/Cmd+Espacio: demonio raíz que solo reenvía el aviso.
+  # La pulsación larga de Win/Cmd la detecta el compositor (aso-compositor-meta).
   systemd.services.aso-hotkey = {
-    description = "ASO hotkey (Win/Cmd+Espacio abre Buscar e Instalar)";
+    description = "ASO hotkey (Win/Cmd+Espacio abre Buscar e Instalar) y Meta pulsado (compositor)";
     wantedBy = [ "multi-user.target" ];
     serviceConfig = {
       ExecStart = "${apps.aso-hotkey}/bin/aso-hotkey";

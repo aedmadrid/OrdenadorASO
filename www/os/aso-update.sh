@@ -19,7 +19,7 @@ fi
 
 DEST="${ASO_NIXOS_DIR:-/etc/nixos}"
 REPO_TARBALL="${ASO_UPDATE_TARBALL:-https://github.com/aedmadrid/OrdenadorASO/archive/refs/heads/main.tar.gz}"
-FILES=(flake.nix configuration.nix aso-login.nix aso-apps.nix aso-update.sh aso-roaming.py aso-greeter.py aso-session-end.py)
+FILES=(flake.nix configuration.nix aso-login.nix aso-apps.nix aso-refind.nix refind.nix aso-update.sh aso-roaming.py aso-greeter.py aso-session-end.py)
 TREES=(cutefish-nixos assets)
 BACKUP_ROOT="$DEST/backups"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
@@ -64,7 +64,7 @@ if [ -z "$OS_SRC" ] || [ ! -f "$OS_SRC/flake.nix" ] || [ ! -d "$OS_SRC/cutefish-
 fi
 
 # Validar antes de tocar /etc/nixos.
-for f in flake.nix configuration.nix aso-login.nix aso-apps.nix; do
+for f in flake.nix configuration.nix aso-login.nix aso-apps.nix aso-refind.nix refind.nix; do
   if [ ! -s "$OS_SRC/$f" ] || ! nix-instantiate --parse "$OS_SRC/$f" >/dev/null 2>&1; then
     log "ERROR: $f no tiene sintaxis Nix válida; no se cambia nada"
     exit 1
