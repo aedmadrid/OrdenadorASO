@@ -194,6 +194,11 @@ let
     cp -f ${refind}/refind_x64.efi "$BOOT_DIR/BOOTX64.EFI"
     cp -f "$REFIND_DIR/refind.conf" "$BOOT_DIR/refind.conf"
     cp -f "$REFIND_DIR/aso-menuentries.conf" "$BOOT_DIR/aso-menuentries.conf"
+    # rEFInd busca la carpeta icons junto a su binario: al arrancar desde el
+    # respaldo EFI/BOOT/BOOTX64.EFI también debe existir EFI/BOOT/icons.
+    rm -rf "$BOOT_DIR/icons"
+    cp -r ${refind}/icons "$BOOT_DIR/icons"
+    chmod -R u+rwX,go+rX,go-w "$BOOT_DIR/icons"
 
     # Registrar rEFInd como primera opción de arranque en la NVRAM.
     TOUCH_EFI=${if config.boot.loader.efi.canTouchEfiVariables then "1" else "0"}
