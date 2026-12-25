@@ -77,8 +77,20 @@ def verificado_request(path: str, payload: dict[str, Any] | None = None, timeout
         method="POST",
         headers={"Content-Type": "application/json", "User-Agent": "ASOLinux-Greeter/1.0"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        # Un QR caducado/desconocido puede responder 404/410 con JSON
+        # {"status":"unknown"}; hay que devolverlo para que el QR se renueve.
+        try:
+            body = exc.read().decode()
+            parsed = json.loads(body)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+        raise
 
 
 def make_qr_matrix(text: str) -> list[str]:
