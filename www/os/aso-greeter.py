@@ -396,6 +396,10 @@ def handle_ui_request(req: dict[str, Any]) -> dict[str, Any]:
     if cmd == "poweroff":
         return control_request({"action": "poweroff"}, timeout=5)
 
+    # Reinicio oculto del greeter: escribir «reiniciar» + Enter.
+    if cmd == "restart":
+        return control_request({"action": "restart"}, timeout=5)
+
     if cmd == "root_auth":
         password = str(req.get("password", ""))
         res = control_request({"action": "root_auth", "password": password}, timeout=10)

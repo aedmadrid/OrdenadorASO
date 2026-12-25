@@ -1528,16 +1528,17 @@ class ControlHandler(socketserver.StreamRequestHandler):
             res = bt_pair(str(req.get("mac", "")))
         elif action == "root_auth":
             res = root_auth(str(req.get("password", "")))
-        elif action == "poweroff":
-            # Apagado oculto del greeter: se para el roaming y se apaga.
-            def _do_poweroff() -> None:
+        elif action in ("poweroff", "restart"):
+            # Apagado/reinicio oculto del greeter: se para el roaming y se apaga o reinicia.
+            mode = "reboot" if action == "restart" else "poweroff"
+            def _do_power() -> None:
                 time.sleep(0.6)
                 try:
-                    run(["systemctl", "poweroff"])
+                    run(["systemctl", mode])
                 except Exception as exc:  # noqa: BLE001
-                    log(f"fallo apagando: {exc}")
-            log("apagado solicitado desde el greeter")
-            threading.Thread(target=_do_poweroff, daemon=True).start()
+                    log(f"fallo en systemctl {mode}: {exc}")
+            log(f"{'reinicio' if action == 'restart' else 'apagado'} solicitado desde el greeter")
+            threading.Thread(target=_do_power, daemon=True).start()
             res = {"ok": True}
         else:
             res = {"ok": False, "error": "accion_desconocida"}

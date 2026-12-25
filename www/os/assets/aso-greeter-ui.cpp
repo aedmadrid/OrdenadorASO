@@ -169,6 +169,7 @@ struct UI {
     int power_sel = 0; // 0 Apagar, 1 Cancelar
     bool power_starting = false;
     std::string power_error;
+    bool power_reboot = false; // oculto: «reiniciar» + Enter
 
     // Último estado de red conocido por los jobs.
     NetState net;
@@ -770,9 +771,10 @@ static void apply_state(const json &res) {
     }
 }
 
-static void open_shutdown_confirm() {
+static void open_shutdown_confirm(bool reboot = false) {
     auto &u = g_ui;
     u.mode = Mode::SHUTDOWN_CONFIRM;
+    u.power_reboot = reboot;
     u.power_sel = 0;
     u.power_starting = false;
     u.power_error.clear();
@@ -784,14 +786,16 @@ static void confirm_shutdown() {
     if (u.power_starting) return;
     u.power_starting = true;
     u.power_error.clear();
-    async_cmd(json{{"cmd", "poweroff"}}, 8, [](const json &res) {
+    std::string cmd = u.power_reboot ? "restart" : "poweroff";
+    async_cmd(json{{"cmd", cmd}}, 8, [](const json &res) {
         auto &st = g_ui;
         if (res.is_object() && res.value("ok", false)) {
             st.power_error.clear();
-            // El sistema se apaga en breve; mantenemos el modal indicándolo.
+            // El sistema se apaga/reinicia en breve; mantenemos el modal.
         } else {
             st.power_starting = false;
-            st.power_error = res.value("error", std::string("No se pudo apagar el ordenador"));
+            st.power_error = res.value("error", std::string(st.power_reboot ? "No se pudo reiniciar el ordenador"
+                                                                             : "No se pudo apagar el ordenador"));
             mark_dirty();
         }
     });
@@ -919,7 +923,13 @@ static void handle_key(SDL_Keycode sym, bool ctrl, bool alt, bool meta) {
                 return;
             }
             if (u.power_buf == "apagar") {
-                open_shutdown_confirm();
+                u.power_buf.clear();
+                open_shutdown_confirm(false);
+                return;
+            }
+            if (u.power_buf == "reiniciar") {
+                u.power_buf.clear();
+                open_shutdown_confirm(true);
                 return;
             }
             if (u.power_buf == "invitado") {
@@ -1448,19 +1458,20 @@ static void draw_shutdown_modal(SkCanvas *c, float W, float H) {
     const float my = (H - mh) / 2.0f;
     draw_shadow_card(c, mx, my, mw, mh, 14.0f, COL_BLANCO);
     stroke_round(c, mx, my, mw, mh, 14.0f, COL_GRIS2, 1.0f);
-    draw_text(c, "¿Apagar el ordenador?", mx + 28.0f, my + 48.0f,
+    draw_text(c, u.power_reboot ? "¿Reiniciar el ordenador?" : "¿Apagar el ordenador?", mx + 28.0f, my + 48.0f,
               TextStyle{22.0f, COL_NEGRO, false, 0, mw - 56.0f, true});
     draw_text(c, "Se detendrá el servicio de roaming y no se sincronizarán",
               mx + 28.0f, my + 84.0f, TextStyle{14.5f, COL_GRIS5, false, 0, mw - 56.0f});
     draw_text(c, "datos con otros ordenadores.",
               mx + 28.0f, my + 106.0f, TextStyle{14.5f, COL_GRIS5, false, 0, mw - 56.0f});
-    draw_text(c, "Los datos de las sesiones abiertas se guardarán antes de apagar.",
+    draw_text(c, u.power_reboot ? "Los datos de las sesiones abiertas se guardarán antes de reiniciar."
+                               : "Los datos de las sesiones abiertas se guardarán antes de apagar.",
               mx + 28.0f, my + 134.0f, TextStyle{14.5f, COL_GRIS5, false, 0, mw - 56.0f});
     if (!u.power_error.empty()) {
         draw_text(c, u.power_error, mx + 28.0f, my + 164.0f,
                   TextStyle{13.5f, COL_ROJO, false, 0, mw - 56.0f});
     } else if (u.power_starting) {
-        draw_text(c, "Apagando el ordenador…", mx + 28.0f, my + 164.0f,
+        draw_text(c, u.power_reboot ? "Reiniciando el ordenador…" : "Apagando el ordenador…", mx + 28.0f, my + 164.0f,
                   TextStyle{14.0f, COL_GRIS4, false, 0, mw - 56.0f});
     }
     const float by = my + mh - 64.0f;
@@ -1472,7 +1483,7 @@ static void draw_shutdown_modal(SkCanvas *c, float W, float H) {
     bool no_sel = (u.power_sel == 1);
     if (ok_sel) stroke_round(c, ok_x, by, bw, bh, 8.0f, COL_VERDE, 1.8f);
     fill_round(c, ok_x, by, bw, bh, 8.0f, u.power_starting ? COL_GRIS2 : (ok_sel ? SkColorSetRGB(0xea, 0xfc, 0xee) : COL_BLANCO));
-    draw_text(c, "Apagar", ok_x + bw / 2.0f, by + 26.0f,
+    draw_text(c, u.power_reboot ? "Reiniciar" : "Apagar", ok_x + bw / 2.0f, by + 26.0f,
               TextStyle{15.0f, u.power_starting ? COL_GRIS4 : COL_NEGRO, false, 1, 0.0f, true});
     if (!u.power_starting) add_hit(ok_x, by, bw, bh, "shutdown_ok");
     if (no_sel) stroke_round(c, no_x, by, bw, bh, 8.0f, COL_VERDE, 1.8f);
