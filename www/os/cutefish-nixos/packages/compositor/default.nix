@@ -55,6 +55,10 @@ stdenv.mkDerivation (finalAttrs: {
     # ASOLinux: Meta (Win/Cmd) solo muestra el escritorio una vez, dos abren
     # Mission Control (overview) y mantenerlo abre «Buscar e Instalar».
     ./aso-compositor-meta.patch
+    # ASOLinux: sistema sin contraseña (login por QR). No se bloquea la
+    # sesión al suspender, apagar la pantalla por inactividad, cerrar la tapa
+    # ni con ScreenSaver.Lock/Meta+L; el botón de apagado suspende.
+    ./aso-compositor-nolock.patch
   ];
 
   # Everything else with an FHS path. The session directories and the default

@@ -12,7 +12,8 @@
 #   --clave /ruta/key    copia esta cluster.key a /etc/aso-roaming/cluster.key
 #   --si                 no pedir confirmación de borrado
 #
-# Particiona en GPT: ESP 512 MiB, raíz ext4 50 %, /ASO ext4 50 %.
+# Particiona en GPT: ESP 512 MiB, raíz ext4 35 % (máx. 30 GiB) y /ASO ext4
+# con todo el espacio restante (siempre mayor que la raíz).
 
 set -euo pipefail
 
@@ -60,14 +61,25 @@ if [ "$ASSUME_YES" -ne 1 ]; then
   [ "$CONFIRM" = "SI" ] || die "instalación cancelada"
 fi
 
-log "Creando particiones GPT (ESP 512 MiB, raíz 50 %, /ASO 50 %)..."
+DISK_BYTES="$(blockdev --getsize64 "$DISK")"
+TOTAL_MIB="$((DISK_BYTES / 1024 / 1024))"
+ROOT_START_MIB=513
+AVAIL_MIB="$((TOTAL_MIB - ROOT_START_MIB))"
+[ "$AVAIL_MIB" -ge 8192 ] || die "disco demasiado pequeño para ASOLinux (se necesitan al menos ~9 GiB)"
+ROOT_MIB="$((AVAIL_MIB * 35 / 100))"
+MAX_ROOT_MIB="$((30 * 1024))"
+if [ "$ROOT_MIB" -gt "$MAX_ROOT_MIB" ]; then ROOT_MIB="$MAX_ROOT_MIB"; fi
+ROOT_END_MIB="$((ROOT_START_MIB + ROOT_MIB))"
+ASO_MIB="$((AVAIL_MIB - ROOT_MIB))"
+
+log "Creando particiones GPT (ESP 512 MiB, raíz ${ROOT_MIB} MiB, /ASO ${ASO_MIB} MiB)..."
 wipefs -a "$DISK" || true
 parted --script "$DISK" \
   mklabel gpt \
   mkpart ESP fat32 1MiB 513MiB \
   set 1 esp on \
-  mkpart root ext4 513MiB 50% \
-  mkpart ASO ext4 50% 100%
+  mkpart root ext4 513MiB "${ROOT_END_MIB}MiB" \
+  mkpart ASO ext4 "${ROOT_END_MIB}MiB" 100%
 partprobe "$DISK" || true
 udevadm settle || sleep 2
 

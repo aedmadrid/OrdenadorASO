@@ -165,20 +165,84 @@ APP="$(affinity_dir)"'
     '';
   };
 
-  artcraft-launcher = pkgs.appimageTools.wrapType2 {
-    pname = "artcraft-launcher";
+  # ArtCraft Launcher: se actualiza solo a la última release de GitHub en
+  # /var/lib/artcraft-launcher. El binario empaquetado queda como respaldo
+  # si todavía no hay descarga o no hay red.
+  artcraft-bundled = pkgs.appimageTools.wrapType2 {
+    pname = "artcraft-launcher-bundled";
     version = "0.21.1";
     src = pkgs.fetchurl {
       url = "https://github.com/storytold/craft-launcher/releases/download/v0.21.1/artcraft-launcher-0.21.1-linux-x86_64.AppImage";
       hash = "sha256-oWJi8+TGfYaszIztuLPrW09zqc4+8IhGZmjMvFeF2qs=";
     };
-    extraInstallCommands = ''
-      install -Dm444 ${./assets/artcraft.png} $out/share/icons/hicolor/512x512/apps/artcraft-launcher.png
-      install -Dm644 ${./assets/artcraft-launcher.desktop} $out/share/applications/artcraft-launcher.desktop
-    '';
   };
+
+  artcraft-launcher-script = pkgs.writeScriptBin "artcraft-launcher" ''
+    #!${pkgs.runtimeShell}
+    if [ -x /var/lib/artcraft-launcher/artcraft-launcher.AppImage ]; then
+      exec /run/current-system/sw/bin/appimage-run /var/lib/artcraft-launcher/artcraft-launcher.AppImage "$@"
+    fi
+    exec ${artcraft-bundled}/bin/artcraft-launcher "$@"
+  '';
+
+  artcraft-launcher = pkgs.runCommand "artcraft-launcher" { } ''
+    mkdir -p $out/bin $out/share/applications $out/share/icons/hicolor/512x512/apps
+    ln -s ${artcraft-launcher-script}/bin/artcraft-launcher $out/bin/artcraft-launcher
+    install -Dm444 ${./assets/artcraft.png} $out/share/icons/hicolor/512x512/apps/artcraft-launcher.png
+    install -Dm644 ${./assets/artcraft-launcher.desktop} $out/share/applications/artcraft-launcher.desktop
+  '';
+
+  artcraft-updater = pkgs.writeScriptBin "aso-artcraft-update" ''
+    #!${pkgs.runtimeShell}
+    set -eu
+    export PATH=${lib.makeBinPath [ pkgs.curl pkgs.python3 pkgs.coreutils pkgs.gnused ]}:$PATH
+    DIR=/var/lib/artcraft-launcher
+    mkdir -p "$DIR"
+    chmod 0755 "$DIR" 2>/dev/null || true
+    api="https://api.github.com/repos/storytold/craft-launcher/releases/latest"
+    json="$(curl -fsSL --connect-timeout 10 --max-time 30 -H 'User-Agent: ASOLinux' "$api" 2>/dev/null || true)"
+    [ -n "$json" ] || exit 0
+    info="$(printf '%s' "$json" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    tag = str(d.get("tag_name", ""))
+    for a in d.get("assets", []):
+        n = str(a.get("name", "")).lower()
+        if "linux" in n and "x86_64" in n and n.endswith(".appimage"):
+            print(tag)
+            print(str(a.get("browser_download_url", "")))
+            break
+except Exception:
+    pass
+')"
+    [ -n "$info" ] || exit 0
+    tag="$(printf '%s\n' "$info" | head -n 1)"
+    url="$(printf '%s\n' "$info" | sed -n '2p')"
+    [ -n "$url" ] || exit 0
+    if [ -s "$DIR/artcraft-launcher.AppImage" ] && [ -f "$DIR/version" ] && \
+       [ "$(cat "$DIR/version")" = "$tag" ]; then
+      exit 0
+    fi
+    tmp="$DIR/.artcraft-launcher.AppImage.part"
+    rm -f "$tmp"
+    if ! curl -fL --retry 3 --connect-timeout 15 --max-time 600 \
+      -H 'User-Agent: ASOLinux' -o "$tmp" "$url"; then
+      rm -f "$tmp"
+      exit 0
+    fi
+    size="$(stat -c %s "$tmp" 2>/dev/null || echo 0)"
+    if [ "$size" -lt 5000000 ]; then
+      rm -f "$tmp"
+      exit 0
+    fi
+    chmod 0755 "$tmp"
+    mv -f "$tmp" "$DIR/artcraft-launcher.AppImage"
+    printf '%s\n' "$tag" > "$DIR/version"
+  '';
+
 in
 {
-  inherit aso-branding aso-hidden-apps affinity-studio artcraft-launcher google-chrome-aso notion-electron-aso
+  inherit aso-branding aso-hidden-apps affinity-studio artcraft-launcher artcraft-updater google-chrome-aso notion-electron-aso
     buscar-e-instalar aso-buscar-data aso-hotkey;
 }

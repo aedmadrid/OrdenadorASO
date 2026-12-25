@@ -70,7 +70,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 mkdir -p "$BACKUP_DIR"
 chmod 700 "$BACKUP_DIR" 2>/dev/null || true
-for f in flake.nix flake.lock configuration.nix aso-login.nix aso-apps.nix aso-refind.nix refind.nix aso-update.sh aso-roaming.py aso-greeter.py aso-session-end.py; do
+for f in flake.nix flake.lock configuration.nix aso-login.nix aso-apps.nix aso-refind.nix refind.nix aso-installer.nix aso-tools.nix aso-update.sh aso-roaming.py aso-greeter.py aso-session-end.py; do
     [ -f "$DEST/$f" ] && cp -a "$DEST/$f" "$BACKUP_DIR/$f"
 done
 for d in cutefish-nixos assets; do
@@ -95,7 +95,7 @@ if [ -z "$OS_SRC" ] || [ ! -f "$OS_SRC/flake.nix" ] || [ ! -d "$OS_SRC/cutefish-
     exit 1
 fi
 
-for nixfile in flake.nix configuration.nix aso-login.nix aso-apps.nix aso-refind.nix refind.nix; do
+for nixfile in flake.nix configuration.nix aso-login.nix aso-apps.nix aso-refind.nix refind.nix aso-installer.nix aso-tools.nix; do
     if ! nix-instantiate --parse "$OS_SRC/$nixfile" > /dev/null 2>&1; then
         echo "[ERROR] $nixfile tiene errores de sintaxis. Abortando."
         exit 1

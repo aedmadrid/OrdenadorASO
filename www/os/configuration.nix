@@ -8,11 +8,56 @@
 let
   aso = pkgs.callPackage ./aso-login.nix { };
   apps = pkgs.callPackage ./aso-apps.nix { };
+
+  # Mantenimiento automático mientras el PC está en el greeter sin uso:
+  # limpia paquetes sueltos del nix store y comprueba/instala actualizaciones.
+  greeterMaintenance = pkgs.writeShellScript "aso-greeter-maintenance" ''
+    #!${pkgs.runtimeShell}
+    export PATH=${lib.makeBinPath [
+      config.nix.package
+      config.systemd.package
+      pkgs.coreutils
+      pkgs.procps
+      pkgs.gnugrep
+      pkgs.gawk
+    ]}:/run/current-system/sw/bin:/run/wrappers/bin
+    export HOME=/root
+    log() { echo "[aso-mantenimiento] $*"; }
+
+    greeter_idle() {
+      # El greeter (cage + aso-greeter) debe estar en pantalla...
+      pgrep -u greeter -f aso-greeter >/dev/null 2>&1 || return 1
+      # ...y no puede haber ninguna sesión de usuario real iniciada.
+      local users
+      users="$(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $3}' | \
+        grep -v -E '^(greeter|root)?$' | sort -u || true)"
+      [ -z "$users" ] || return 1
+      return 0
+    }
+
+    if ! greeter_idle; then
+      log "el PC está en uso; no toca mantenimiento"
+      exit 0
+    fi
+
+    log "limpiando paquetes sueltos no usados del nix store"
+    ${config.nix.package.out}/bin/nix-collect-garbage 2>/dev/null || true
+
+    if ! greeter_idle; then
+      log "el PC se ha empezado a usar; no se comprueban actualizaciones"
+      exit 0
+    fi
+
+    log "comprobando actualizaciones del sistema"
+    ${aso.aso-update}/bin/aso-update || true
+  '';
 in
 {
   imports = [
     ./hardware-configuration.nix
     ./aso-refind.nix
+    ./aso-installer.nix
+    ./aso-tools.nix
   ];
 
   # Menos escrituras innecesarias de atime en discos lentos (sin discard
@@ -34,6 +79,13 @@ in
   boot.loader.efi.canTouchEfiVariables = true;
   aso.refind.enable = true;
   aso.refind.generationsLimit = 2;
+  # En el disco instalador (SSD externo) rEFInd ofrece «Instalar ASOLinux».
+  # El servicio solo se activa con aso.installer=1 y si existe el payload.
+  aso.refind.installer = true;
+  # Herramientas en el menú de rEFInd: comprobar/reparar disco y limpiar
+  # paquetes de NixOS (aso-tools.nix). Son entradas manuales aparte.
+  aso.refind.tools = true;
+  aso.tools.enable = true;
 
   # Cambia el hostname en cada PC (se muestra en ASO.app al confirmar el QR).
   networking.hostName = "asolinux";
@@ -68,6 +120,10 @@ in
   environment.sessionVariables = {
     LANG = "es_ES.UTF-8";
     LANGUAGE = "es_ES:es";
+    # Decoraciones de ventana del compositor Cutefish (estilo ASOLinux) en
+    # apps GTK/Qt nativas; en Flatpak se aplica además con flatpak override.
+    GTK_CSD = "0";
+    QT_WAYLAND_DISABLE_WINDOWDECORATION = "1";
   };
   i18n.supportedLocales = [ "en_US.UTF-8/UTF-8" "es_ES.UTF-8/UTF-8" ];
   # Fusiona en /run/current-system/sw/share/locale los catálogos .mo de todos
@@ -260,6 +316,26 @@ in
 
   # Atajo global Win/Cmd+Espacio: demonio raíz que solo reenvía el aviso.
   # La pulsación larga de Win/Cmd la detecta el compositor (aso-compositor-meta).
+  # ArtCraft Launcher se actualiza solo a la última release de GitHub.
+  systemd.services.aso-artcraft-update = {
+    description = "Actualizar ArtCraft Launcher a la última versión";
+    wants = [ "network-online.target" ];
+    after = [ "network-online.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${apps.artcraft-updater}/bin/aso-artcraft-update";
+      TimeoutStartSec = "15min";
+    };
+  };
+  systemd.timers.aso-artcraft-update = {
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnBootSec = "2min";
+      OnCalendar = "daily";
+      Persistent = true;
+    };
+  };
+
   systemd.services.aso-hotkey = {
     description = "ASO hotkey (Win/Cmd+Espacio abre Buscar e Instalar) y Meta pulsado (compositor)";
     wantedBy = [ "multi-user.target" ];
@@ -298,7 +374,8 @@ in
   };
 
   # Actualizaciones automáticas: sincroniza la configuración desde el repo
-  # público de GitHub y actualiza nixpkgs (parches de seguridad) cada día.
+  # público de GitHub y actualiza nixpkgs (parches de seguridad). Se lanza
+  # desde el mantenimiento del greeter (o a mano con systemctl start).
   systemd.services.aso-update = {
     description = "Actualización remota de ASOLinux (config + parches de seguridad)";
     wants = [ "network-online.target" ];
@@ -311,11 +388,26 @@ in
       IOSchedulingClass = "idle";
     };
   };
-  systemd.timers.aso-update = {
+  # Mantenimiento periódico solo si el PC está en el greeter sin uso:
+  # borra paquetes sueltos no usados del nix store y comprueba actualizaciones.
+  systemd.services.aso-greeter-maintenance = {
+    description = "Mantenimiento en el greeter (limpiar nix store y comprobar actualizaciones)";
+    wants = [ "network-online.target" ];
+    after = [ "network-online.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${greeterMaintenance}";
+      TimeoutStartSec = "4h";
+      Nice = 10;
+      IOSchedulingClass = "idle";
+    };
+  };
+  systemd.timers.aso-greeter-maintenance = {
     wantedBy = [ "timers.target" ];
     timerConfig = {
-      OnCalendar = "*-*-* 04:30:00";
-      RandomizedDelaySec = "1h";
+      OnBootSec = "3min";
+      OnUnitActiveSec = "6h";
+      RandomizedDelaySec = "10min";
       Persistent = true;
     };
   };

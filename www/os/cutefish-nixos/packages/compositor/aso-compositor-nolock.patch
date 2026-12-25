@@ -1,0 +1,102 @@
+--- a/src/session/session_controller.cpp
++++ b/src/session/session_controller.cpp
+@@ -77,18 +77,12 @@
+ 
+ bool SessionController::requestLock()
+ {
+-    // A lock asked for while an unlock is under way cancels it: the lock
+-    // screen comes back at once and has to be authenticated again.
+-    if (m_state == SessionState::Unlocking && m_unlockingFrom == SessionState::Locked) {
+-        setState(SessionState::Locking);
+-        if (m_secure)
+-            m_secure->setCovered(true, false);
+-        return true;
+-    }
+-    if (isBlocked())
+-        return false;
+-    setState(SessionState::Locking);
+-    return true;
++    // ASOLinux: en este sistema no hay contraseña de sesión (el acceso es
++    // por QR desde el greeter). Cualquier petición de bloqueo (suspender,
++    // apagar la pantalla por inactividad, cerrar la tapa, el botón de
++    // apagado, org.freedesktop.ScreenSaver.Lock o atajos como Meta+L) se
++    // ignora: al volver se entra directamente en el escritorio.
++    return false;
+ }
+ 
+ void SessionController::setDisplayConfiguration(const display::AppliedConfiguration &configuration)
+--- a/src/session/sleep_lock.cpp
++++ b/src/session/sleep_lock.cpp
+@@ -63,7 +63,8 @@
+         return false;
+     }
+     m_started = true;
+-    inhibit();
++    // ASOLinux: no se bloquea la pantalla al suspender, así que no hace
++    // falta retrasar el sueño para bloquearla.
+     updateLockedHint(m_session->state());
+     return true;
+ }
+@@ -92,14 +93,8 @@
+ void SleepLock::prepareForSleep(bool sleeping)
+ {
+     m_sleeping = sleeping;
+-    if (!sleeping) {
+-        inhibit();
+-        return;
+-    }
+-    // An unlock from the login screen finishes first; onSessionStateChanged
+-    // locks after it.
+-    m_session->requestLock();
+-    releaseWhenLocked();
++    // ASOLinux: sistema sin contraseña; al suspender no se bloquea la sesión.
++    // Al despertar se vuelve directamente al escritorio.
+ }
+ 
+ void SleepLock::onSessionStateChanged(SessionState state)
+--- a/src/session/screen_saver_service.cpp
++++ b/src/session/screen_saver_service.cpp
+@@ -92,19 +92,11 @@
+ 
+ void ScreenSaverService::lock(base::dbus::MethodCall *call)
+ {
+-    if (m_session->state() == SessionState::Locked) {
+-        if (call)
+-            call->reply();
+-        return;
+-    }
+-    if (m_session->state() != SessionState::Locking && !m_session->requestLock()) {
+-        if (call)
+-            call->replyError(failedError, "Session is not available for locking");
+-        return;
+-    }
+-    // Callers may suspend or power off only after every output is securely covered.
++    // ASOLinux: sistema sin contraseña; Lock no bloquea la sesión. Se
++    // responde éxito para que los clientes que bloquean antes de suspender
++    // (cutefish-services, navegadores, etc.) sigan su curso sin error.
+     if (call)
+-        m_pending.push_back(*call);
++        call->reply();
+ }
+ 
+ bool ScreenSaverService::GetActive() const
+--- a/src/session/power_button.cpp
++++ b/src/session/power_button.cpp
+@@ -104,7 +104,16 @@
+     if (m_ignoreRelease || repeated)
+         return true;
+ 
+-    m_session->requestLock();
++    // ASOLinux: el botón de apagado suspende el equipo en vez de bloquear
++    // (el sistema no tiene contraseña de sesión). Al despertar se vuelve
++    // directamente al escritorio.
++    m_manager.callAsync(
++            "Suspend",
++            [](const base::dbus::Reply &reply) {
++                if (reply.isError())
++                    CF_WARNING(logs()) << "Unable to suspend:" << reply.error().message;
++            },
++            true);
+     return true;
+ }
+ 

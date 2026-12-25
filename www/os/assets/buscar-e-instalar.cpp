@@ -84,6 +84,10 @@
 #define ASO_FONT_TITLE "/run/current-system/sw/share/fonts/truetype/DejaVuSans-Bold.ttf"
 #endif
 
+// Altura virtual de la UI: 1000 en vez de 800 = todo se dibuja al 80 % (menos
+// zoom, interfaz más compacta) manteniendo el mismo diseño lógico.
+static constexpr float kUiVirtualHeight = 1000.0f;
+
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
@@ -172,6 +176,8 @@ struct Result {
     std::string appimage_path;
     long long download_size = 0;
     bool top_shelf = false;
+    std::string app_id;
+    std::string source;
 };
 
 struct InstallState {
@@ -210,6 +216,9 @@ struct UI {
     int ctx_sel = -1;
     float ctx_x = 0.0f, ctx_y = 0.0f;
 
+    bool hide_pending = false;
+    std::chrono::steady_clock::time_point hide_at{};
+
     // Arrastrar para reordenar la fila superior (apps instaladas/web abiertas).
     int drag_idx = -1;
     bool drag_active = false;
@@ -225,6 +234,7 @@ struct UI {
     float touch_start_x = 0.0f, touch_start_y = 0.0f;
     float touch_last_x = 0.0f, touch_last_y = 0.0f;
     float touch_scroll_acc = 0.0f;
+    float wheel_acc = 0.0f;
     std::chrono::steady_clock::time_point touch_start_time{};
     bool touch_moved = false;
     bool touch_dragging = false;
@@ -266,6 +276,31 @@ static std::vector<std::function<void()>> g_tasks;
 
 static std::mutex g_installs_mtx;
 static std::map<std::string, InstallState> g_installs;
+
+static std::mutex g_install_ctl_mtx;
+static std::set<std::string> g_install_cancelled;
+static std::map<std::string, pid_t> g_install_pids;
+
+static void install_begin(const std::string &key) {
+    std::lock_guard<std::mutex> lk(g_install_ctl_mtx);
+    g_install_cancelled.erase(key);
+}
+static bool install_is_cancelled(const std::string &key) {
+    std::lock_guard<std::mutex> lk(g_install_ctl_mtx);
+    return g_install_cancelled.count(key) > 0;
+}
+static void install_set_pid(const std::string &key, pid_t pid) {
+    std::lock_guard<std::mutex> lk(g_install_ctl_mtx);
+    if (pid > 0) g_install_pids[key] = pid;
+    else g_install_pids.erase(key);
+}
+static bool installs_active() {
+    std::lock_guard<std::mutex> lk(g_installs_mtx);
+    for (const auto &entry : g_installs) {
+        if (entry.second.active) return true;
+    }
+    return false;
+}
 
 static std::mutex g_files_mtx;
 static std::vector<FileEntry> g_files;
@@ -685,9 +720,52 @@ static void draw_pie_progress(SkCanvas *c, float cx, float cy, float r, int pct)
     ring.setStrokeWidth(1.5f);
     ring.setColor(SkColorSetRGB(0x3a, 0x44, 0x58));
     c->drawCircle(cx, cy, r, ring);
-    std::string label = std::to_string(p) + "%";
-    float fs = p >= 100 ? 10.0f : (p >= 10 ? 11.0f : 12.0f);
-    draw_text(c, label, cx, cy + 4.0f, fs, COL_BLANCO, 1, 0.0f, true);
+    // Sin porcentaje: solo el indicador circular de progreso.
+}
+
+static void draw_cloud_download_badge(SkCanvas *c, float x, float y, float s) {
+    // Aspecto iOS (App Library): nube con flecha de descarga abajo, en la
+    // esquina inferior izquierda del icono de una app no instalada.
+    SkPathBuilder pb;
+    pb.moveTo(x + 0.24f * s, y + 0.86f * s);
+    pb.cubicTo(x + 0.06f * s, y + 0.86f * s, x + 0.02f * s, y + 0.68f * s,
+               x + 0.12f * s, y + 0.58f * s);
+    pb.cubicTo(x + 0.08f * s, y + 0.40f * s, x + 0.24f * s, y + 0.28f * s,
+               x + 0.39f * s, y + 0.35f * s);
+    pb.cubicTo(x + 0.47f * s, y + 0.13f * s, x + 0.79f * s, y + 0.16f * s,
+               x + 0.83f * s, y + 0.42f * s);
+    pb.cubicTo(x + 0.98f * s, y + 0.42f * s, x + 1.02f * s, y + 0.72f * s,
+               x + 0.88f * s, y + 0.86f * s);
+    pb.close();
+    SkPath cloud = pb.detach();
+
+    auto draw_arrow = [&](SkPaint &p) {
+        c->drawLine(x + 0.52f * s, y + 0.46f * s, x + 0.52f * s, y + 0.74f * s, p);
+        c->drawLine(x + 0.39f * s, y + 0.61f * s, x + 0.52f * s, y + 0.75f * s, p);
+        c->drawLine(x + 0.65f * s, y + 0.61f * s, x + 0.52f * s, y + 0.75f * s, p);
+    };
+    SkPaint shadow;
+    shadow.setAntiAlias(true);
+    shadow.setStyle(SkPaint::kStroke_Style);
+    shadow.setStrokeCap(SkPaint::kRound_Cap);
+    shadow.setStrokeJoin(SkPaint::kRound_Join);
+    shadow.setColor(SkColorSetARGB(150, 0, 0, 0));
+    shadow.setStrokeWidth(std::max(2.6f, s * 0.16f));
+    c->save();
+    c->translate(0.0f, 1.4f);
+    c->drawPath(cloud, shadow);
+    draw_arrow(shadow);
+    c->restore();
+
+    SkPaint p;
+    p.setAntiAlias(true);
+    p.setStyle(SkPaint::kStroke_Style);
+    p.setStrokeCap(SkPaint::kRound_Cap);
+    p.setStrokeJoin(SkPaint::kRound_Join);
+    p.setColor(SkColorSetARGB(245, 245, 247, 250));
+    p.setStrokeWidth(std::max(1.7f, s * 0.095f));
+    c->drawPath(cloud, p);
+    draw_arrow(p);
 }
 
 static void draw_crossed_download(SkCanvas *c, float x, float y, float s) {
@@ -1426,6 +1504,8 @@ static std::vector<Result> build_results() {
         r.actions = a.actions;
         r.installed = true;
         r.pinned = g_pinned.count(a.id) > 0;
+        r.app_id = a.id;
+        r.source = a.source;
         all.push_back(std::move(r));
         if (all.size() > 140) break;
     }
@@ -1730,6 +1810,31 @@ static void clear_install_state(const std::string &key) {
     mark_dirty();
 }
 
+static bool install_is_active(const std::string &key) {
+    InstallState st;
+    return install_state_for(key, st);
+}
+
+static void cancel_install(const std::string &key, const std::string &title) {
+    const bool active = install_is_active(key);
+    pid_t pid = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_install_ctl_mtx);
+        g_install_cancelled.insert(key);
+        auto it = g_install_pids.find(key);
+        if (it != g_install_pids.end()) pid = it->second;
+    }
+    if (!active && pid <= 0) {
+        set_status("No hay ninguna descarga en curso para " + title, true);
+        refresh_results();
+        return;
+    }
+    if (pid > 0) kill(-pid, SIGTERM);
+    clear_install_state(key);
+    set_status("Descarga cancelada: " + title);
+    refresh_results();
+}
+
 struct DownloadTarget {
     std::string url;
     long long size = 0;
@@ -1793,16 +1898,19 @@ static bool curl_download(const std::string &url, const std::string &part_path, 
     pid_t pid = fork();
     if (pid < 0) return false;
     if (pid == 0) {
+        setpgid(0, 0);
         freopen("/dev/null", "r", stdin);
         freopen("/dev/null", "w", stdout);
         freopen("/dev/null", "w", stderr);
         execl("/bin/sh", "sh", "-c", cmd.c_str(), static_cast<char *>(nullptr));
         _exit(127);
     }
+    install_set_pid(key, pid);
     int status = 0;
     int simulated = 0;
     auto start = std::chrono::steady_clock::now();
     for (;;) {
+        if (install_is_cancelled(key)) kill(-pid, SIGTERM);
         pid_t r = waitpid(pid, &status, WNOHANG);
         if (r == pid) break;
         if (r < 0) break;
@@ -1819,6 +1927,8 @@ static bool curl_download(const std::string &url, const std::string &part_path, 
         set_install_progress(key, std::max(pct, 1), "Descargando");
         usleep(200000);
     }
+    install_set_pid(key, 0);
+    if (install_is_cancelled(key)) return false;
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
@@ -1867,7 +1977,7 @@ static void launch_result_after_scan(const Result &r, bool open_after) {
         }
         g_ui.visible = false;
         release_ui_resources();
-        if (!g_daemon_mode) g_quit.store(true);
+        if (!g_daemon_mode && !installs_active()) g_quit.store(true);
     }
     refresh_results();
 }
@@ -1881,12 +1991,14 @@ static void start_appimage_install(const Result &r, bool open_after) {
     if (!found) return;
     InstallState st;
     if (install_state_for(r.key, st)) return;
+    install_begin(r.key);
     set_install_progress(r.key, 1, "Resolviendo");
     std::string key = r.key;
     std::string icon = r.icon_path;
     Result rr = r;
     std::thread([ent, key, icon, rr, open_after]() {
         DownloadTarget target = resolve_appimage(ent);
+        if (install_is_cancelled(key)) { clear_install_state(key); return; }
         if (target.url.empty()) {
             clear_install_state(key);
             post_task([ent]() {
@@ -1904,10 +2016,18 @@ static void start_appimage_install(const Result &r, bool open_after) {
             std::error_code ec2;
             fs::remove(part, ec2);
             clear_install_state(key);
-            post_task([ent]() {
-                set_status("Error descargando " + ent.name, true);
-                refresh_results();
-            });
+            if (!install_is_cancelled(key)) {
+                post_task([ent]() {
+                    set_status("Error descargando " + ent.name, true);
+                    refresh_results();
+                });
+            }
+            return;
+        }
+        if (install_is_cancelled(key)) {
+            std::error_code ec2;
+            fs::remove(part, ec2);
+            clear_install_state(key);
             return;
         }
         set_install_progress(key, 99, "Instalando");
@@ -1939,6 +2059,7 @@ static void start_appimage_install(const Result &r, bool open_after) {
 static void start_flatpak_install(const Result &r, bool open_after) {
     InstallState st;
     if (install_state_for(r.key, st)) return;
+    install_begin(r.key);
     set_install_progress(r.key, 1, "Instalando");
     std::string key = r.key;
     std::string id = r.data;
@@ -1954,15 +2075,18 @@ static void start_flatpak_install(const Result &r, bool open_after) {
             return;
         }
         if (pid == 0) {
+            setpgid(0, 0);
             freopen("/dev/null", "r", stdin);
             freopen("/dev/null", "w", stdout);
             freopen("/dev/null", "w", stderr);
             execl("/bin/sh", "sh", "-c", cmd.c_str(), static_cast<char *>(nullptr));
             _exit(127);
         }
+        install_set_pid(key, pid);
         int status = 0;
         int sim = 3;
         for (;;) {
+            if (install_is_cancelled(key)) kill(-pid, SIGTERM);
             pid_t w = waitpid(pid, &status, WNOHANG);
             if (w == pid) break;
             if (w < 0) break;
@@ -1970,13 +2094,16 @@ static void start_flatpak_install(const Result &r, bool open_after) {
             set_install_progress(key, sim, "Descargando");
             usleep(300000);
         }
+        install_set_pid(key, 0);
         bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
         clear_install_state(key);
         if (!ok) {
-            post_task([rr]() {
-                set_status("Error instalando " + rr.title + " (Flatpak)", true);
-                refresh_results();
-            });
+            if (!install_is_cancelled(key)) {
+                post_task([rr]() {
+                    set_status("Error instalando " + rr.title + " (Flatpak)", true);
+                    refresh_results();
+                });
+            }
             return;
         }
         post_task([rr, open_after]() mutable {
@@ -2065,7 +2192,15 @@ static void execute_result(const Result &r) {
     switch (r.type) {
         case RES_APP:
             launch_exec(r.data, r.key);
-            launcher_hide();
+            // Las apps de Flatpak/AppImage pueden tardar unos segundos en
+            // mostrar la ventana: dejamos «Abriendo …» un momento antes de
+            // ocultar el lanzador para que se vea que está arrancando.
+            g_ui.status = "Abriendo " + r.title + "…";
+            g_ui.status_error = false;
+            g_ui.status_time = std::chrono::steady_clock::now();
+            g_ui.hide_pending = true;
+            g_ui.hide_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(1200);
+            mark_dirty();
             break;
         case RES_FILE:
             run_background("xdg-open " + shell_quote(r.data));
@@ -2126,7 +2261,10 @@ static std::vector<ContextItem> build_context_items(const Result &r) {
     if (r.type == RES_DIVIDER || r.type == RES_AI || r.type == RES_SUGGEST) return items;
     InstallState st;
     if (install_state_for(r.key, st)) {
-        items.push_back({st.phase + "… " + std::to_string(st.progress) + " %", "", false});
+        items.push_back({st.phase + "…", "", false});
+        if (r.type == RES_APPIMAGE || r.type == RES_FLATPAK) {
+            items.push_back({"Cancelar descarga", "install_cancel", false});
+        }
         return items;
     }
     if (r.type == RES_APP) {
@@ -2138,6 +2276,12 @@ static std::vector<ContextItem> build_context_items(const Result &r) {
             items.push_back({"", "", true});
             if (r.pinned) items.push_back({"Eliminar del dock", "dock_unpin", false});
             else items.push_back({"Añadir al dock", "dock_pin", false});
+        }
+        // Solo se pueden eliminar las apps instaladas por el usuario
+        // (AppImage/Flatpak); las que vienen con el SO son de solo lectura.
+        if (r.source == "flatpak" || r.source == "appimage") {
+            items.push_back({"", "", true});
+            items.push_back({"Eliminar app", "uninstall", false});
         }
     } else if (r.type == RES_WEB) {
         items.push_back({"Abrir", "open", false});
@@ -2179,6 +2323,50 @@ static void open_context_menu(int row_idx, float lx, float ly) {
     mark_dirty();
 }
 
+static void uninstall_installed_app(const Result &r) {
+    if ((r.source != "flatpak" && r.source != "appimage") || r.app_id.empty()) return;
+    const std::string title = r.title;
+    const std::string source = r.source;
+    const std::string app_id = r.app_id;
+    const std::string desktop_id = r.desktop_id;
+    const bool pinned = r.pinned;
+    set_status("Eliminando " + title + "…");
+    refresh_results();
+    std::thread([title, source, app_id, desktop_id, pinned]() {
+        if (pinned && !desktop_id.empty()) dock_pin_dbus(desktop_id, false);
+        bool ok = true;
+        if (source == "flatpak") {
+            std::string cmd = "flatpak --user uninstall -y --delete-data " +
+                              shell_quote(app_id) + " >/dev/null 2>&1";
+            int rc = std::system(cmd.c_str());
+            ok = WIFEXITED(rc) && WEXITSTATUS(rc) == 0;
+            std::error_code ec;
+            fs::remove_all(g_home / ".var/app" / app_id, ec);
+            fs::remove_all(g_home / ".local/share/flatpak/app" / app_id, ec);
+            ec.clear();
+            fs::remove_all(g_home / ".cache/flatpak" / app_id, ec);
+        } else {
+            std::string stem = app_id;
+            const std::string prefix = "aso-appimage-";
+            if (stem.rfind(prefix, 0) == 0) stem = stem.substr(prefix.size());
+            std::error_code ec;
+            fs::path file = g_home / "Aplicaciones" / (stem + ".AppImage");
+            fs::remove(file, ec);
+            if (ec) ok = false;
+            ec.clear();
+            fs::remove(g_home / "Aplicaciones" / (stem + ".AppImage.part"), ec);
+            ec.clear();
+            fs::remove(g_home / ".local/share/applications" / (app_id + ".desktop"), ec);
+        }
+        post_task([title, ok]() {
+            set_status(ok ? ("Eliminado " + title + " y liberado espacio en disco")
+                          : ("No se pudo eliminar " + title), !ok);
+            scan_apps();
+            refresh_results();
+        });
+    }).detach();
+}
+
 static void execute_context_action(const Result &r, const std::string &action) {
     if (action.empty()) return;
     if (action == "open") {
@@ -2189,6 +2377,8 @@ static void execute_context_action(const Result &r, const std::string &action) {
             launch_exec(r.actions[static_cast<size_t>(idx)].exec, r.key);
             launcher_hide();
         }
+    } else if (action == "uninstall") {
+        uninstall_installed_app(r);
     } else if (action == "dock_pin" || action == "dock_unpin") {
         bool add = action == "dock_pin";
         if (r.type == RES_WEB) ensure_and_pin_web(r, add);
@@ -2202,6 +2392,8 @@ static void execute_context_action(const Result &r, const std::string &action) {
         bool open_after = action == "install_open";
         if (r.type == RES_APPIMAGE) start_appimage_install(r, open_after);
         else if (r.type == RES_FLATPAK) start_flatpak_install(r, open_after);
+    } else if (action == "install_cancel") {
+        cancel_install(r.key, r.title);
     } else if (action == "artcraft_open" || action == "artcraft_launcher") {
         run_background("artcraft-launcher");
         launcher_hide();
@@ -2249,9 +2441,12 @@ static void release_ui_resources() {
 
 static void launcher_hide() {
     if (!g_ui.visible) return;
+    g_ui.hide_pending = false;
     g_ui.visible = false;
     release_ui_resources();
-    if (!g_daemon_mode) g_quit.store(true);
+    // Si hay descargas en curso, el proceso de UI se queda vivo (oculto) para
+    // que terminen; el demonio lo vuelve a mostrar al pulsar el atajo.
+    if (!g_daemon_mode && !installs_active()) g_quit.store(true);
 }
 
 static void cf_registry_global(void *, wl_registry *registry, uint32_t name, const char *interface,
@@ -2518,11 +2713,11 @@ static void update_cutefish_glass(float Wl, float H, float canvas_scale) {
     int ww = 0, wh = 0;
     SDL_GetWindowSize(g_win, &ww, &wh);
     if (wh <= 0) return;
-    const float factor = static_cast<float>(wh) / 800.0f;
+    const float factor = static_cast<float>(wh) / std::max(1.0f, H);
     const float panel_w = std::min(1080.0f, Wl - 110.0f);
     const float px = (Wl - panel_w) / 2.0f;
     const float panel_y = 124.0f;
-    const float panel_h = std::max(220.0f, H - 130.0f - panel_y);
+    const float panel_h = std::max(220.0f, H - 190.0f - panel_y);
     const int x = static_cast<int>(std::lround(px * factor));
     const int y = static_cast<int>(std::lround(panel_y * factor));
     const int w = static_cast<int>(std::lround(panel_w * factor));
@@ -2579,6 +2774,24 @@ static bool ensure_sdl() {
     return true;
 }
 
+static void ensure_flatpak_decorations_env() {
+    // Forzar decoraciones de ventana del compositor (estilo ASOLinux) en las
+    // apps Flatpak (GIMP, Inkscape, Krita...): sin CSD de GTK/Qt.
+    std::error_code ec;
+    fs::path f = g_home / ".local/share/flatpak/overrides/global";
+    bool has_gtk = false, has_qt = false;
+    {
+        std::ifstream in(f);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.find("GTK_CSD=0") != std::string::npos) has_gtk = true;
+            if (line.find("QT_WAYLAND_DISABLE_WINDOWDECORATION=1") != std::string::npos) has_qt = true;
+        }
+    }
+    if (has_gtk && has_qt) return;
+    run_capture("flatpak --user override --env=GTK_CSD=0 --env=QT_WAYLAND_DISABLE_WINDOWDECORATION=1 >/dev/null 2>&1");
+}
+
 static void launcher_show() {
     if (g_ui.visible) return;
     if (!ensure_sdl()) return;
@@ -2616,7 +2829,10 @@ static void launcher_show() {
     g_ui.touch_moved = false;
     g_ui.touch_dragging = false;
     g_ui.touch_long = false;
+    g_ui.wheel_acc = 0.0f;
+    g_ui.hide_pending = false;
     load_catalog();
+    ensure_flatpak_decorations_env();
     ensure_all_web_apps();
     clear_suggestions();
     scan_apps();
@@ -2634,6 +2850,7 @@ static void toggle_launcher() {
 
 static void set_query(const std::string &q) {
     g_ui.query = q;
+    g_ui.wheel_acc = 0.0f;
     if (g_ui.query.size() > 200) g_ui.query.resize(200);
     if (g_ui.query.size() >= 2) start_file_index_scan(false);
     refresh_results();
@@ -2762,6 +2979,31 @@ static void grid_move(int dx, int dy) {
             g_ui.selected = items[static_cast<size_t>(col)];
         }
     }
+    mark_dirty();
+}
+
+static void grid_scroll(int delta) {
+    if (delta == 0 || g_ui.results.empty()) return;
+    auto rows = build_grid_rows(g_grid_cols);
+    if (rows.empty()) return;
+    auto find_row = [&](int start, int dir) -> int {
+        int r = std::max(0, std::min(start, static_cast<int>(rows.size()) - 1));
+        while (r >= 0 && r < static_cast<int>(rows.size())) {
+            if (!rows[r].divider && !rows[r].items.empty()) return r;
+            r += dir;
+        }
+        return -1;
+    };
+    int cur = find_row(g_ui.scroll, 1);
+    if (cur < 0) cur = find_row(g_ui.scroll, -1);
+    if (cur < 0) return;
+    int target = std::max(0, std::min(cur + delta, static_cast<int>(rows.size()) - 1));
+    int r = find_row(target, delta > 0 ? 1 : -1);
+    if (r < 0) r = find_row(target, delta > 0 ? -1 : 1);
+    if (r < 0) return;
+    g_ui.scroll = r;
+    if (!rows[static_cast<size_t>(r)].items.empty())
+        g_ui.selected = rows[static_cast<size_t>(r)].items.front();
     mark_dirty();
 }
 
@@ -3135,6 +3377,15 @@ static void draw_search_bar(SkCanvas *c, float W, float H, bool glass) {
     ip.setColor(SkColorSetARGB(185, 235, 238, 244));
     ip.setStyle(SkPaint::kStroke_Style);
     ip.setStrokeWidth(2.4f);
+    auto now = std::chrono::steady_clock::now().time_since_epoch();
+    bool blink = (std::chrono::duration_cast<std::chrono::milliseconds>(now).count() / 520) % 2 == 0;
+    auto draw_caret = [&](float x) {
+        if (!blink) return;
+        SkPaint cp;
+        cp.setAntiAlias(true);
+        cp.setColor(COL_VERDE);
+        c->drawRect(SkRect::MakeXYWH(x, 17.0f, 2.6f, 32.0f), cp);
+    };
     if (g_ui.query.empty()) {
         // Placeholder centrado: icono + texto forman un grupo centrado en la cápsula.
         const char *ph = "Busca apps, archivos, en internet o pregunta";
@@ -3147,19 +3398,15 @@ static void draw_search_bar(SkCanvas *c, float W, float H, bool glass) {
         c->drawLine(ix + 6.0f, 37.0f, ix + 12.0f, 43.0f, ip);
         draw_text(c, ph, group_x + icon_w + gap, 41.0f, 20.0f,
                   SkColorSetARGB(195, 235, 238, 244), 0, W - group_x - 18.0f);
+        // Cursor de escritura parpadeando en la posición donde se escribirá.
+        draw_caret(68.0f);
     } else {
         c->drawCircle(38.0f, 31.0f, 8.0f, ip);
         c->drawLine(44.0f, 37.0f, 50.0f, 43.0f, ip);
         draw_text(c, g_ui.query, 68.0f, 41.0f, 22.0f, COL_BLANCO, 0, W - 100.0f);
         float qw = measure_text(g_ui.query, 22.0f, false);
-        float caret_x = std::min(W - 28.0f, 70.0f + qw + 2.0f);
-        auto now = std::chrono::steady_clock::now().time_since_epoch();
-        bool blink = (std::chrono::duration_cast<std::chrono::milliseconds>(now).count() / 500) % 2 == 0;
-        if (blink) {
-            SkPaint cp;
-            cp.setColor(COL_VERDE);
-            c->drawRect(SkRect::MakeXYWH(caret_x, 18.0f, 2.0f, 30.0f), cp);
-        }
+        float caret_x = std::min(W - 28.0f, 70.4f + qw);
+        draw_caret(caret_x);
     }
 }
 
@@ -3186,7 +3433,7 @@ static void draw_ui(SkCanvas *c, float W, float H) {
     const float panel_y = search_y + search_h + 18.0f;
     const float footer_h = 36.0f;
     // Tarjeta flotante: deja ver el escritorio y el dock alrededor.
-    const float panel_bottom_limit = H - 130.0f;
+    const float panel_bottom_limit = H - 190.0f;
     float panel_h = std::max(220.0f, panel_bottom_limit - panel_y);
 
     if (!g_glass_active) {
@@ -3413,15 +3660,18 @@ static void draw_ui(SkCanvas *c, float W, float H) {
                 draw_text(c, letter, icon_x + icon_s / 2.0f, icon_y + 44.0f, 28.0f, COL_BLANCO, 1, 0.0f, true);
             }
 
-            bool show_cross = !res.installed && res.type != RES_WEB && res.type != RES_AI &&
+            bool show_cloud = !res.installed && !installing && res.type != RES_WEB && res.type != RES_AI &&
                               res.type != RES_SUGGEST && res.type != RES_FILE && res.type != RES_DIVIDER;
-            float title_max = cell_w - 22.0f - (show_cross ? 18.0f : 0.0f);
+            if (show_cloud) {
+                // Nube de descarga superpuesta en la esquina inferior izquierda
+                // del icono, como en la Biblioteca de apps de iOS.
+                draw_cloud_download_badge(c, icon_x - 3.0f, icon_y + icon_s - 20.0f, 22.0f);
+            }
+            float title_max = cell_w - 22.0f;
             std::string shown_title = elide_text(res.title, 14.0f, true, title_max);
             float tw = measure_text(shown_title, 14.0f, true);
-            float total_w = tw + (show_cross ? 18.0f : 0.0f);
-            float tx = cell_x + (cell_w - total_w) / 2.0f;
+            float tx = cell_x + (cell_w - tw) / 2.0f;
             draw_text(c, shown_title, tx, y + 98.0f, 14.0f, COL_TEXTO, 0, 0.0f, true);
-            if (show_cross) draw_crossed_download(c, tx + tw + 4.0f, y + 85.0f, 14.0f);
 
             add_hit(cell_x + 4.0f, y + 2.0f, cell_w - 8.0f, rh - 6.0f, act);
         }
@@ -3752,7 +4002,11 @@ static int run_ui(bool foreground) {
             }
         }
 
-        if (!g_ui.visible) break;
+        if (!g_ui.visible) {
+            // Oculto pero con descargas en curso: seguir bombeando tareas.
+            if (installs_active()) continue;
+            break;
+        }
         if (!g_ren || !g_win) continue;
 
         if (g_ui.touch_active && !g_ui.touch_moved && !g_ui.touch_long && !g_ui.ctx_open &&
@@ -3767,9 +4021,9 @@ static int run_ui(bool foreground) {
             SDL_GetCurrentRenderOutputSize(g_ren, &ow, &oh);
             if (ow <= 0 || oh <= 0) SDL_GetWindowSize(g_win, &ow, &oh);
             if (ow <= 0 || oh <= 0) { ow = 1280; oh = 800; }
-            float scale = static_cast<float>(std::max(1, oh)) / 800.0f;
+            float scale = static_cast<float>(std::max(1, oh)) / kUiVirtualHeight;
             lx = static_cast<float>(tf.x) * (static_cast<float>(ow) / scale);
-            ly = static_cast<float>(tf.y) * 800.0f;
+            ly = static_cast<float>(tf.y) * kUiVirtualHeight;
         };
 
         SDL_Event ev;
@@ -3786,13 +4040,13 @@ static int run_ui(bool foreground) {
             } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
                 int ow = 0, oh = 0;
                 SDL_GetCurrentRenderOutputSize(g_ren, &ow, &oh);
-                float scale = static_cast<float>(std::max(1, oh)) / 800.0f;
+                float scale = static_cast<float>(std::max(1, oh)) / kUiVirtualHeight;
                 fill_hover(ev.motion.x / scale, ev.motion.y / scale);
                 drag_motion(ev.motion.x / scale, ev.motion.y / scale);
             } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
                 int ow = 0, oh = 0;
                 SDL_GetCurrentRenderOutputSize(g_ren, &ow, &oh);
-                float scale = static_cast<float>(std::max(1, oh)) / 800.0f;
+                float scale = static_cast<float>(std::max(1, oh)) / kUiVirtualHeight;
                 if (ev.button.button == SDL_BUTTON_LEFT) {
                     click_at(ev.button.x / scale, ev.button.y / scale);
                 } else if (ev.button.button == SDL_BUTTON_RIGHT) {
@@ -3801,14 +4055,21 @@ static int run_ui(bool foreground) {
             } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
                 int ow = 0, oh = 0;
                 SDL_GetCurrentRenderOutputSize(g_ren, &ow, &oh);
-                float scale = static_cast<float>(std::max(1, oh)) / 800.0f;
+                float scale = static_cast<float>(std::max(1, oh)) / kUiVirtualHeight;
                 if (ev.button.button == SDL_BUTTON_LEFT) {
                     mouse_up(ev.button.x / scale, ev.button.y / scale);
                 }
             } else if (ev.type == SDL_EVENT_MOUSE_WHEEL) {
                 if (g_ui.ctx_open) continue;
-                if (ev.wheel.y > 0) grid_move(0, -1);
-                else if (ev.wheel.y < 0) grid_move(0, 1);
+                float wy = ev.wheel.y;
+                if (wy == 0.0f) wy = static_cast<float>(ev.wheel.integer_y);
+                g_ui.wheel_acc += wy;
+                g_ui.wheel_acc = std::max(-6.0f, std::min(6.0f, g_ui.wheel_acc));
+                int steps = static_cast<int>(g_ui.wheel_acc);
+                if (steps != 0) {
+                    g_ui.wheel_acc -= static_cast<float>(steps);
+                    grid_scroll(-steps);
+                }
             } else if (ev.type == SDL_EVENT_FINGER_DOWN) {
                 float lx = 0.0f, ly = 0.0f;
                 touch_logical(ev.tfinger, lx, ly);
@@ -3826,11 +4087,25 @@ static int run_ui(bool foreground) {
                 touch_finger_cancel(ev.tfinger);
             }
         }
-        if (!g_ui.visible || !g_ren) break;
+        if (!g_ui.visible) {
+            // Si se ha cerrado en este mismo bucle y hay descargas activas,
+            // seguir vivo en segundo plano en vez de salir y cortar la descarga.
+            if (installs_active()) continue;
+            break;
+        }
+        if (!g_ren) break;
 
         auto now = std::chrono::steady_clock::now();
+        if (g_ui.visible && g_ui.hide_pending && now >= g_ui.hide_at) {
+            g_ui.hide_pending = false;
+            launcher_hide();
+            if (!g_ui.visible) {
+                if (installs_active()) continue;
+                break;
+            }
+        }
         static auto last_blink = now;
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_blink).count() > 450) {
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_blink).count() > 240) {
             last_blink = now;
             mark_dirty();
         }
@@ -3851,7 +4126,7 @@ static int run_ui(bool foreground) {
         if (!g_tex) continue;
         std::fill(g_pixels.begin(), g_pixels.end(), 0u);
         g_hits.clear();
-        float scale = static_cast<float>(oh) / 800.0f;
+        float scale = static_cast<float>(oh) / kUiVirtualHeight;
         float Wl = static_cast<float>(ow) / scale;
         auto canvas = SkCanvas::MakeRasterDirectN32(ow, oh, reinterpret_cast<SkPMColor *>(g_pixels.data()),
                                                     static_cast<size_t>(ow) * 4);
@@ -3859,10 +4134,10 @@ static int run_ui(bool foreground) {
             canvas->clear(SkColorSetARGB(0, 0, 0, 0));
             canvas->save();
             canvas->scale(scale, scale);
-            draw_ui(canvas.get(), Wl, 800.0f);
+            draw_ui(canvas.get(), Wl, kUiVirtualHeight);
             canvas->restore();
         }
-        update_cutefish_glass(Wl, 800.0f, scale);
+        update_cutefish_glass(Wl, kUiVirtualHeight, scale);
         SDL_UpdateTexture(g_tex, nullptr, g_pixels.data(), ow * 4);
         SDL_SetRenderDrawBlendMode(g_ren, SDL_BLENDMODE_NONE);
         SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 0);

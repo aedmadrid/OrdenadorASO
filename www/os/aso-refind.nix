@@ -7,7 +7,7 @@
 # EFI/BOOT/BOOTX64.EFI por si se pierde la NVRAM).
 #
 # El comportamiento pedido:
-#   - bootloader oculto (hideui all + pantalla en blanco hasta pulsar tecla)
+#   - bootloader oculto (pantalla en blanco hasta pulsar tecla; luego menú con etiquetas)
 #   - espera 60 s y arranca la última opción usada (default_selection "+,ASOLinux")
 #   - /boot/EFI/refind/refind.conf es editable y las actualizaciones NO lo
 #     sobrescriben; solo se regenera aso-menuentries.conf con las generaciones.
@@ -30,9 +30,11 @@ let
     # Espera 1 minuto antes de arrancar automáticamente la opción por defecto.
     timeout 60
 
-    # Bootloader oculto: sin banner, textos ni pistas. Con screensaver -1 la
-    # pantalla queda en blanco hasta que se pulsa una tecla o pasa el tiempo.
-    hideui all
+    # Bootloader oculto: pantalla en blanco hasta que se pulsa una tecla o
+    # pasa el tiempo. Al pulsar una tecla se muestra el menú con las etiquetas
+    # (generaciones, «Instalar ASOLinux» en el disco instalador y las
+    # herramientas de disco/limpieza).
+    hideui banner,arrows,hints,editor,badges
     screensaver -1
 
     # Guardar el estado de rEFInd (última opción, etiquetas ocultas) en la ESP.
@@ -58,6 +60,8 @@ let
     out_path = pathlib.Path(sys.argv[2])
     limit = int(sys.argv[3]) if len(sys.argv) > 3 else 2
 
+    installer = len(sys.argv) > 4 and sys.argv[4] == "1"
+    tools = len(sys.argv) > 5 and sys.argv[5] == "1"
     entries = []
     entries_dir = esp / "loader" / "entries"
     if entries_dir.is_dir():
@@ -90,6 +94,7 @@ let
             entries.append((version, fields.get("title", path.stem), fields, initrds, " ".join(options)))
 
     entries.sort(key=lambda item: (-item[0], item[1]))
+    installer_source = entries[0] if entries else None
     if limit > 0:
         entries = entries[:limit]
 
@@ -114,6 +119,32 @@ let
         if options:
             lines.append('    options "' + quoted(options) + '"')
         lines.append("}")
+    if installer and installer_source is not None:
+        _version, _title, fields, initrds, options = installer_source
+        lines.append('menuentry "Instalar ASOLinux" {')
+        lines.append("    icon /EFI/refind/icons/func_install.png")
+        lines.append("    loader " + efi_path(fields["linux"]))
+        for initrd in initrds:
+            lines.append("    initrd " + efi_path(initrd))
+        opts = (options + " aso.installer=1").strip()
+        lines.append('    options "' + quoted(opts) + '"')
+        lines.append("}")
+    if tools and installer_source is not None:
+        _version, _title, fields, initrds, options = installer_source
+
+        def tool_entry(label, icon, extra):
+            lines.append('menuentry "' + label + '" {')
+            lines.append("    icon " + icon)
+            lines.append("    loader " + efi_path(fields["linux"]))
+            for initrd in initrds:
+                lines.append("    initrd " + efi_path(initrd))
+            opts = (options + " " + extra).strip()
+            lines.append('    options "' + quoted(opts) + '"')
+            lines.append("}")
+
+        tool_entry("Comprobar disco", "/EFI/refind/icons/func_reset.png", "aso.tool=disk-check")
+        tool_entry("Reparar disco (sectores)", "/EFI/refind/icons/tool_rescue.png", "aso.tool=disk-repair")
+        tool_entry("Limpiar paquetes NixOS", "/EFI/refind/icons/func_install.png", "aso.tool=nix-gc")
     lines.append("")
 
     out_path.write_text("\n".join(lines))
@@ -156,7 +187,7 @@ let
     fi
 
     # Entradas de las generaciones NixOS actuales (se regeneran siempre).
-    ${pkgs.python3}/bin/python3 ${genMenuEntries} "$ESP" "$REFIND_DIR/aso-menuentries.conf" ${toString cfg.generationsLimit}
+    ${pkgs.python3}/bin/python3 ${genMenuEntries} "$ESP" "$REFIND_DIR/aso-menuentries.conf" ${toString cfg.generationsLimit} ${if cfg.installer then "1" else "0"} ${if cfg.tools then "1" else "0"}
 
     # Copia de respaldo para cuando el firmware no encuentre la entrada NVRAM
     # (p. ej. SSD externo en otro PC): EFI/BOOT/BOOTX64.EFI también es rEFInd.
@@ -210,6 +241,26 @@ in
       description = ''
         Número de generaciones NixOS que se muestran en el menú de rEFInd.
         Debe coincidir con boot.loader.systemd-boot.configurationLimit.
+      '';
+    };
+
+    installer = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Añade al menú de rEFInd una opción «Instalar ASOLinux» que arranca el
+        mismo kernel con aso.installer=1 para abrir el instalador TUI portátil
+        (usa /etc/aso-instalador del disco instalador).
+      '';
+    };
+
+    tools = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Añade al menú de rEFInd las herramientas de mantenimiento
+        «Comprobar disco», «Reparar disco (sectores)» y «Limpiar paquetes
+        NixOS» (implementadas en aso-tools.nix).
       '';
     };
   };
