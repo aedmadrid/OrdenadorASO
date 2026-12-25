@@ -36,10 +36,11 @@ let
     hideui banner,arrows,hints,editor,badges
     screensaver 0
 
-    # Resolución fija de bajo ancho de banda: evita que algunas pantallas
-    # HDMI entren en un bucle de conexión/desconexión con el modo que deja
-    # el firmware por defecto (especialmente a 4K).
-    resolution 1024 768
+    # Modo texto del firmware: evita los cambios de modo gráfico (GOP) que
+    # provocan en algunas pantallas HDMI un bucle de conexión/desconexión.
+    # El menú sigue siendo navegable con flechas y Enter, con todas las
+    # entradas (generaciones, instalar y herramientas).
+    textonly
 
     # Guardar el estado de rEFInd (última opción, etiquetas ocultas) en la ESP.
     use_nvram false
