@@ -40,16 +40,34 @@ let
       exit 0
     fi
 
-    log "limpiando paquetes sueltos no usados del nix store"
-    ${config.nix.package.out}/bin/nix-collect-garbage 2>/dev/null || true
+    STAMP_DIR=/var/lib/aso-maintenance
+    STAMP="$STAMP_DIR/last"
+    mkdir -p "$STAMP_DIR"
+    now="$(date +%s)"
+    last=0
+    [ -f "$STAMP" ] && last="$(cat "$STAMP" 2>/dev/null || echo 0)"
+    # Como mucho una pasada cada 6 horas aunque el timer se ejecute antes.
+    if [ "$last" -gt 0 ] && [ $((now - last)) -lt 21600 ]; then
+      exit 0
+    fi
+
+    log "limpiando generaciones antiguas y paquetes sueltos del nix store"
+    ${config.nix.package.out}/bin/nix-env --delete-generations +2 --profile /nix/var/nix/profiles/system >/dev/null 2>&1 || true
+    for prof in /nix/var/nix/profiles/per-user/*/profile; do
+      [ -e "$prof" ] || continue
+      ${config.nix.package.out}/bin/nix-env --delete-generations +2 --profile "$prof" >/dev/null 2>&1 || true
+    done
+    ${config.nix.package.out}/bin/nix-collect-garbage --delete-older-than 7d >/dev/null 2>&1 || true
 
     if ! greeter_idle; then
       log "el PC se ha empezado a usar; no se comprueban actualizaciones"
+      date +%s > "$STAMP"
       exit 0
     fi
 
     log "comprobando actualizaciones del sistema"
     ${aso.aso-update}/bin/aso-update || true
+    date +%s > "$STAMP"
   '';
 in
 {
@@ -91,6 +109,8 @@ in
   networking.hostName = "asolinux";
   networking.networkmanager.enable = true;
   systemd.services.NetworkManager-wait-online.enable = true;
+  # Si no hay red al arrancar, no bloquear el inicio más de lo necesario.
+  systemd.services.NetworkManager-wait-online.serviceConfig.TimeoutStartSec = "15s";
 
   # Necesario para el descubrimiento mDNS de otros PCs de la sede.
   services.avahi = {
@@ -334,9 +354,10 @@ in
   systemd.timers.aso-artcraft-update = {
     wantedBy = [ "timers.target" ];
     timerConfig = {
-      OnBootSec = "2min";
+      OnBootSec = "15min";
       OnCalendar = "daily";
-      Persistent = true;
+      RandomizedDelaySec = "20min";
+      Persistent = false;
     };
   };
 
@@ -374,6 +395,7 @@ in
       Restart = "always";
       RestartSec = 2;
       IOSchedulingClass = "idle";
+      TimeoutStopSec = 10;
     };
   };
 
@@ -388,6 +410,7 @@ in
       Type = "oneshot";
       ExecStart = "${aso.aso-update}/bin/aso-update";
       TimeoutStartSec = "4h";
+      TimeoutStopSec = "15s";
       Nice = 10;
       IOSchedulingClass = "idle";
     };
@@ -402,6 +425,7 @@ in
       Type = "oneshot";
       ExecStart = "${greeterMaintenance}";
       TimeoutStartSec = "4h";
+      TimeoutStopSec = "15s";
       Nice = 10;
       IOSchedulingClass = "idle";
     };
@@ -409,27 +433,15 @@ in
   systemd.timers.aso-greeter-maintenance = {
     wantedBy = [ "timers.target" ];
     timerConfig = {
-      OnBootSec = "3min";
-      OnUnitActiveSec = "6h";
-      RandomizedDelaySec = "10min";
-      Persistent = true;
+      OnBootSec = "10min";
+      OnUnitActiveSec = "1h";
+      RandomizedDelaySec = "5min";
+      Persistent = false;
     };
   };
 
-  # Limpieza automática manteniendo como máximo 2 generaciones del sistema
-  # (y de perfiles de usuario) para no llenar el disco.
-  nix.gc = {
-    automatic = true;
-    dates = "daily";
-    options = "--delete-older-than 7d";
-  };
-  systemd.services.nix-gc.preStart = ''
-    ${config.nix.package.out}/bin/nix-env --delete-generations +2 --profile /nix/var/nix/profiles/system || true
-    for prof in /nix/var/nix/profiles/per-user/*/profile; do
-      [ -e "$prof" ] || continue
-      ${config.nix.package.out}/bin/nix-env --delete-generations +2 --profile "$prof" || true
-    done
-  '';
+  # La limpieza de generaciones antiguas y paquetes sueltos se hace en el
+  # mantenimiento del greeter (sin GC automático al arrancar o apagar).
   nix.settings.auto-optimise-store = true;
 
   # Limpieza diaria de usuarios y datos caducados (30 días desde último login).
@@ -446,7 +458,7 @@ in
     wantedBy = [ "timers.target" ];
     timerConfig = {
       OnCalendar = "daily";
-      Persistent = true;
+      Persistent = false;
     };
   };
 
@@ -459,13 +471,16 @@ in
     serviceConfig = {
       Type = "oneshot";
       ExecStart = "${aso.aso-roaming}/bin/aso-roaming seal-inactive";
+      TimeoutStopSec = "10s";
+      Nice = 10;
+      IOSchedulingClass = "idle";
     };
   };
   systemd.timers.aso-roaming-seal = {
     wantedBy = [ "timers.target" ];
     timerConfig = {
-      OnBootSec = "2min";
-      OnUnitActiveSec = "5min";
+      OnBootSec = "20min";
+      OnUnitActiveSec = "1h";
     };
   };
 

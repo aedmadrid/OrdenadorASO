@@ -826,6 +826,19 @@ static void start_guest_session() {
 
 static void do_action(const std::string &action) {
     auto &u = g_ui;
+    if (action == "session_back") {
+        u.st.phase = "starting";
+        u.st.error.clear();
+        u.st.approved_name.clear();
+        u.st.qr.clear();
+        u.guest_starting = false;
+        u.mode = Mode::MAIN;
+        mark_dirty();
+        async_cmd(json{{"cmd", "session_reset"}}, 5, [](const json &res) {
+            (void)res;
+        });
+        return;
+    }
     if (action == "wifi_toggle") {
         if (u.mode == Mode::MAIN) open_wifi_panel();
         else if (u.mode == Mode::WIFI_PANEL) close_wifi_panel();
@@ -891,6 +904,12 @@ static void handle_key(SDL_Keycode sym, bool ctrl, bool alt, bool meta) {
     bool enter = (sym == SDLK_RETURN || sym == SDLK_KP_ENTER);
 
     if (u.mode == Mode::MAIN) {
+        if (u.st.phase == "starting_session_error") {
+            if (sym == SDLK_ESCAPE || enter || sym == SDLK_BACKSPACE) {
+                do_action("session_back");
+            }
+            return;
+        }
         if (sym == SDLK_w && !ctrl && !alt && !meta) {
             u.power_buf.clear();
             open_wifi_panel();
@@ -1119,6 +1138,17 @@ static void draw_main(SkCanvas *c, float W, float H) {
                   TextStyle{24.0f, COL_NEGRO, false, 1, W - 120.0f, true});
         draw_text(c, u.st.error.empty() ? "Inténtalo de nuevo." : u.st.error, cx, 402.0f,
                   TextStyle{16.0f, COL_ROJO, false, 1, W - 120.0f});
+        // Botón para volver atrás y reintentar con el QR.
+        const float bw = 170.0f, bh = 44.0f;
+        const float bx = cx - bw / 2.0f, by = 456.0f;
+        const bool hover = (u.hover_action == "session_back");
+        fill_round(c, bx, by, bw, bh, 9.0f,
+                   hover ? SkColorSetRGB(0x2b, 0xc9, 0x42) : COL_VERDE);
+        draw_text(c, "Volver", cx, by + 28.0f,
+                  TextStyle{17.0f, COL_NEGRO, false, 1, 0.0f, true});
+        add_hit(bx, by, bw, bh, "session_back");
+        draw_text(c, "Esc o Enter para volver al inicio de sesión", cx, by + 68.0f,
+                  TextStyle{13.0f, COL_GRIS4, false, 1, W - 120.0f});
         return;
     }
 

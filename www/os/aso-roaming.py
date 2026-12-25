@@ -24,6 +24,7 @@ import os
 import pwd
 import re
 import shutil
+import signal
 import socket
 import socketserver
 import struct
@@ -43,6 +44,8 @@ from urllib.parse import quote, urlparse
 
 RETENTION_DAYS = int(os.environ.get("ASO_RETENTION_DAYS", "30"))
 LOCK = threading.RLock()
+PREPARE_LOCK = threading.Lock()
+PREPARE_ACTIVE = 0
 # Cachés y apps locales que NUNCA se sincronizan por roaming. Las apps
 # instaladas desde «Buscar e Instalar» (AppImages, Flatpaks, web apps) tampoco
 # viajan entre PCs: cada equipo las instala en su ámbito de usuario.
@@ -1496,7 +1499,14 @@ class ControlHandler(socketserver.StreamRequestHandler):
             return
         action = req.get("action")
         if action == "prepare":
-            res = prepare_session(str(req.get("profile_id", "")), str(req.get("username", "")), str(req.get("name", "")))
+            global PREPARE_ACTIVE
+            with PREPARE_LOCK:
+                PREPARE_ACTIVE += 1
+            try:
+                res = prepare_session(str(req.get("profile_id", "")), str(req.get("username", "")), str(req.get("name", "")))
+            finally:
+                with PREPARE_LOCK:
+                    PREPARE_ACTIVE -= 1
         elif action == "guest_prepare":
             res = prepare_guest_session()
         elif action == "gc":
@@ -1505,7 +1515,12 @@ class ControlHandler(socketserver.StreamRequestHandler):
             profile_id = str(req.get("profile_id", ""))
             res = {"ok": True, "sealed": seal_user(profile_id, force=bool(req.get("force")))}
         elif action == "seal_inactive":
-            res = {"ok": True, "sealed": seal_inactive()}
+            with PREPARE_LOCK:
+                busy = PREPARE_ACTIVE > 0
+            if busy:
+                res = {"ok": True, "sealed": 0, "skipped": "preparando_sesion"}
+            else:
+                res = {"ok": True, "sealed": seal_inactive()}
         elif action == "status":
             with LOCK:
                 res = {
@@ -1640,6 +1655,11 @@ def control_request(req: dict[str, Any]) -> dict[str, Any]:
 
 def main() -> None:
     if len(sys.argv) < 2 or sys.argv[1] == "serve":
+        def _fast_exit(*_args: Any) -> None:
+            # No esperar a hilos bloqueados (descargas/cifrado) al apagar.
+            os._exit(0)
+        signal.signal(signal.SIGTERM, _fast_exit)
+        signal.signal(signal.SIGINT, _fast_exit)
         serve()
         return
     cmd = sys.argv[1]

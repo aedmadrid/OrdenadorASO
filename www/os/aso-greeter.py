@@ -198,10 +198,13 @@ def activate_user(user: dict[str, Any]) -> None:
     profile_id = str(user.get("id") or "")
     username = str(user.get("username") or "")
     full_name = " ".join(x for x in (user.get("nombre"), user.get("apellido")) if x).strip() or username
+    started = time.monotonic()
+    log(f"preparando cuenta {local_user} ({username})…")
     res = control_request(
         {"action": "prepare", "profile_id": profile_id, "username": username, "name": full_name},
-        timeout=120,
+        timeout=600,
     )
+    log(f"cuenta preparada en {time.monotonic() - started:.1f}s: {res.get('source', '')}")
     if not res.get("ok"):
         if res.get("error") == "active_elsewhere":
             raise RuntimeError(f"Esta cuenta ya tiene una sesión abierta en {res.get('active_on', 'otro PC')}.")
@@ -301,9 +304,13 @@ def qr_worker() -> None:
                 try:
                     activate_user(user)
                 except Exception as exc:
+                    msg = str(exc)
+                    if isinstance(exc, (TimeoutError, socket.timeout)) or msg == "timed out":
+                        msg = "La preparación de la cuenta tardó demasiado. Vuelve atrás e inténtalo de nuevo."
                     with LOCK:
                         STATE["phase"] = "starting_session_error"
-                        STATE["error"] = str(exc)
+                        STATE["error"] = msg
+                    log(f"error preparando sesión: {exc}")
                 continue
             if status in ("expired", "cancelled", "consumed", "unknown"):
                 with LOCK:
@@ -382,6 +389,18 @@ def handle_ui_request(req: dict[str, Any]) -> dict[str, Any]:
         return control_request({"action": "bt_pair", "mac": mac}, timeout=45)
 
     # Acceso de invitado oculto: escribir «invitado» en el greeter.
+    # Volver atrás desde la pantalla de error: descartar el intento y generar
+    # un QR nuevo sin reiniciar el greeter.
+    if cmd == "session_reset":
+        with LOCK:
+            STATE["phase"] = "starting"
+            STATE["error"] = ""
+            STATE["approved_user"] = None
+            STATE["session"] = None
+            STATE["qr_matrix"] = []
+        log("sesión cancelada por el usuario; generando QR nuevo")
+        return {"ok": True}
+
     if cmd == "guest_start":
         try:
             activate_guest()
