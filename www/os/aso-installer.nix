@@ -40,7 +40,13 @@ let
     echo "================================================================"
     echo ""
 
-    /etc/aso-instalador/instalar.sh
+    CHECK_ARGS=()
+    for arg in $(cat /proc/cmdline); do
+      if [ "$arg" = "aso.installer.check=1" ]; then
+        CHECK_ARGS=(--comprobar-sectores)
+      fi
+    done
+    /etc/aso-instalador/instalar.sh "''${CHECK_ARGS[@]}"
     rc=$?
     echo ""
     if [ "$rc" -eq 0 ]; then

@@ -70,7 +70,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 mkdir -p "$BACKUP_DIR"
 chmod 700 "$BACKUP_DIR" 2>/dev/null || true
-for f in flake.nix flake.lock configuration.nix aso-login.nix aso-apps.nix aso-refind.nix refind.nix aso-installer.nix aso-tools.nix aso-update.sh aso-roaming.py aso-greeter.py aso-session-end.py; do
+for f in flake.nix flake.lock configuration.nix aso-login.nix aso-apps.nix aso-refind.nix refind.nix aso-installer.nix aso-tools.nix aso-instalador.sh aso-update.sh aso-roaming.py aso-greeter.py aso-session-end.py; do
     [ -f "$DEST/$f" ] && cp -a "$DEST/$f" "$BACKUP_DIR/$f"
 done
 for d in cutefish-nixos assets; do
@@ -101,6 +101,7 @@ for nixfile in flake.nix configuration.nix aso-login.nix aso-apps.nix aso-refind
         exit 1
     fi
 done
+bash -n "$OS_SRC/aso-instalador.sh" || { echo "[ERROR] aso-instalador.sh tiene errores de sintaxis. Abortando."; exit 1; }
 for pyfile in aso-roaming.py aso-greeter.py aso-session-end.py; do
     if ! python3 -m py_compile "$OS_SRC/$pyfile"; then
         echo "[ERROR] $pyfile no compila. Abortando."

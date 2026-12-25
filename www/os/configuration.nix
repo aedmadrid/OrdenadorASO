@@ -97,13 +97,13 @@ in
   boot.loader.efi.canTouchEfiVariables = true;
   aso.refind.enable = true;
   aso.refind.generationsLimit = 2;
-  # En el disco instalador (SSD externo) rEFInd ofrece «Instalar ASOLinux».
-  # El servicio solo se activa con aso.installer=1 y si existe el payload.
-  aso.refind.installer = true;
-  # Herramientas en el menú de rEFInd: comprobar/reparar disco y limpiar
-  # paquetes de NixOS (aso-tools.nix). Son entradas manuales aparte.
-  aso.refind.tools = true;
-  aso.tools.enable = true;
+  # Las entradas de rEFInd que no son generaciones (Instalar ASOLinux,
+  # Comprobar/Reparar disco, Limpiar paquetes NixOS) solo van en el SSD de
+  # administración/instalador, cuyo hostname es «sede-aso». Los PC instalados
+  # normales solo muestran las generaciones de ASOLinux.
+  aso.refind.installer = config.networking.hostName == "sede-aso";
+  aso.refind.tools = config.networking.hostName == "sede-aso";
+  aso.tools.enable = config.networking.hostName == "sede-aso";
 
   # Cambia el hostname en cada PC (se muestra en ASO.app al confirmar el QR).
   networking.hostName = "asolinux";

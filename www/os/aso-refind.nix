@@ -120,14 +120,20 @@ let
         lines.append("}")
     if installer and installer_source is not None:
         _version, _title, fields, initrds, options = installer_source
-        lines.append('menuentry "Instalar ASOLinux" {')
-        lines.append("    icon /EFI/refind/icons/func_install.png")
-        lines.append("    loader " + efi_path(fields["linux"]))
-        for initrd in initrds:
-            lines.append("    initrd " + efi_path(initrd))
-        opts = (options + " aso.installer=1").strip()
-        lines.append('    options "' + quoted(opts) + '"')
-        lines.append("}")
+
+        def installer_entry(label, extra):
+            lines.append('menuentry "' + label + '" {')
+            lines.append("    icon /EFI/refind/icons/func_install.png")
+            lines.append("    loader " + efi_path(fields["linux"]))
+            for initrd in initrds:
+                lines.append("    initrd " + efi_path(initrd))
+            opts = (options + " " + extra).strip()
+            lines.append('    options "' + quoted(opts) + '"')
+            lines.append("}")
+
+        installer_entry("Instalar ASOLinux", "aso.installer=1")
+        installer_entry("Instalar ASOLinux (analizar sectores)",
+                        "aso.installer=1 aso.installer.check=1")
     if tools and installer_source is not None:
         _version, _title, fields, initrds, options = installer_source
 
