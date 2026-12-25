@@ -30,12 +30,11 @@ let
     # Espera 2 segundos antes de arrancar automáticamente la opción por defecto.
     timeout 2
 
-    # Bootloader oculto: pantalla en blanco hasta que se pulsa una tecla o
-    # pasa el tiempo. Al pulsar una tecla se muestra el menú con las etiquetas
-    # (generaciones, «Instalar ASOLinux» en el disco instalador y las
-    # herramientas de disco/limpieza).
+    # Menú limpio (sin banner ni adornos) pero visible con la cuenta atrás de
+    # 2 s: cualquier tecla cancela el arranque automático y deja elegir otra
+    # entrada (generaciones, «Instalar ASOLinux» o herramientas).
     hideui banner,arrows,hints,editor,badges
-    screensaver -1
+    screensaver 0
 
     # Guardar el estado de rEFInd (última opción, etiquetas ocultas) en la ESP.
     use_nvram false
