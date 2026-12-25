@@ -8,7 +8,7 @@
 #
 # El comportamiento pedido:
 #   - bootloader oculto (pantalla en blanco hasta pulsar tecla; luego menú con etiquetas)
-#   - espera 60 s y arranca la última opción usada (default_selection "+,ASOLinux")
+#   - espera 2 s y arranca la última opción usada (default_selection "+,ASOLinux")
 #   - /boot/EFI/refind/refind.conf es editable y las actualizaciones NO lo
 #     sobrescriben; solo se regenera aso-menuentries.conf con las generaciones.
 
@@ -27,8 +27,8 @@ let
     # Las entradas de las generaciones se regeneran aparte en
     # aso-menuentries.conf (incluido al final de este archivo).
 
-    # Espera 1 minuto antes de arrancar automáticamente la opción por defecto.
-    timeout 60
+    # Espera 2 segundos antes de arrancar automáticamente la opción por defecto.
+    timeout 2
 
     # Bootloader oculto: pantalla en blanco hasta que se pulsa una tecla o
     # pasa el tiempo. Al pulsar una tecla se muestra el menú con las etiquetas
