@@ -95,6 +95,28 @@ in
   boot.loader.systemd-boot.enable = true;
   boot.loader.systemd-boot.configurationLimit = 2;
   boot.loader.efi.canTouchEfiVariables = true;
+
+  # Plymouth + arranque silencioso: splash de ASOLinux durante el inicio y
+  # sin mensajes del kernel/initrd/systemd en pantalla.
+  boot.plymouth.enable = true;
+  boot.plymouth.theme = "spinner";
+  boot.plymouth.logo = ./assets/aso-logo-plymouth.png;
+  boot.initrd.verbose = false;
+  boot.consoleLogLevel = 3;
+  boot.kernelParams = [
+    "quiet"
+    "loglevel=3"
+    "udev.log_level=3"
+    "udev.log_priority=3"
+    "rd.udev.log_level=3"
+    "vt.global_cursor_default=0"
+    "systemd.show_status=auto"
+  ];
+  # El greeter espera a que Plymouth suelte la pantalla antes de dibujar.
+  systemd.services.greetd = {
+    after = [ "plymouth-quit-wait.service" ];
+    wants = [ "plymouth-quit-wait.service" ];
+  };
   aso.refind.enable = true;
   aso.refind.generationsLimit = 2;
   # Las entradas de rEFInd que no son generaciones (Instalar ASOLinux,
