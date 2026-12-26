@@ -101,7 +101,6 @@ in
   boot.plymouth.enable = true;
   boot.plymouth.theme = "spinner";
   boot.plymouth.logo = ./assets/aso-logo-plymouth.png;
-  boot.initrd.verbose = false;
   boot.consoleLogLevel = 3;
   boot.kernelParams = [
     "quiet"
