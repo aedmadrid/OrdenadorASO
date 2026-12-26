@@ -121,10 +121,9 @@ in
   boot.plymouth.theme = "asolinux";
   boot.plymouth.themePackages = [ plymouthTheme ];
   boot.plymouth.logo = ./assets/plymouth/nokiko-logo.png;
-  boot.consoleLogLevel = 3;
+  boot.consoleLogLevel = 0;
   boot.kernelParams = [
     "quiet"
-    "loglevel=3"
     "udev.log_level=3"
     "udev.log_priority=3"
     "rd.udev.log_level=3"
@@ -136,6 +135,18 @@ in
   systemd.services.greetd = {
     after = [ "plymouth-quit-wait.service" ];
     wants = [ "plymouth-quit-wait.service" ];
+  };
+  # Deja la consola virtual en negro antes de que arranque el greeter: así no
+  # se ve texto de arranque en los cambios Plymouth -> greeter -> sesión.
+  systemd.services.aso-clear-console = {
+    description = "Limpiar la consola virtual antes del greeter";
+    wantedBy = [ "multi-user.target" ];
+    before = [ "greetd.service" "plymouth-quit.service" "plymouth-quit-wait.service" ];
+    after = [ "systemd-vconsole-setup.service" ];
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = "${pkgs.bash}/bin/bash -c 'for t in /dev/tty1 /dev/tty2; do printf "\\033[2J\\033[H\\033[3J" > "$t" 2>/dev/null || true; done'";
+    };
   };
   aso.refind.enable = true;
   aso.refind.generationsLimit = 2;
