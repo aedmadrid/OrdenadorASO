@@ -1,0 +1,93 @@
+# ASOLinux - splash de arranque: logo Nokiko + barra de progreso estilo Apple.
+
+Window.SetBackgroundTopColor(0.016, 0.016, 0.024);
+Window.SetBackgroundBottomColor(0.016, 0.016, 0.024);
+
+screen_w = Window.GetWidth();
+screen_h = Window.GetHeight();
+window_x = Window.GetX();
+window_y = Window.GetY();
+scale = screen_w / 1920.0;
+if (scale < 0.55)
+  {
+    scale = 0.55;
+  }
+
+logo_orig = Image("nokiko-logo.png");
+logo_w = Math.Int(340.0 * scale);
+logo_h = Math.Int(logo_w * logo_orig.GetHeight() / logo_orig.GetWidth());
+logo_img = logo_orig.Scale(logo_w, logo_h);
+logo_sprite = Sprite(logo_img);
+logo_sprite.SetPosition(window_x + (screen_w - logo_w) / 2,
+                       window_y + Math.Int(screen_h * 0.43) - logo_h / 2, 10);
+
+bar_w = Math.Int(360.0 * scale);
+bar_h = Math.Int(8.0 * scale);
+if (bar_h < 5)
+  {
+    bar_h = 5;
+  }
+bar_x = window_x + (screen_w - bar_w) / 2;
+bar_y = window_y + Math.Int(screen_h * 0.43) + logo_h / 2 + Math.Int(72.0 * scale);
+
+track_img = Image("bar-track.png").Scale(bar_w, bar_h);
+track_sprite = Sprite(track_img);
+track_sprite.SetPosition(bar_x, bar_y, 9);
+
+fill_orig = Image("bar-fill.png");
+fill_sprite = Sprite();
+fill_sprite.SetPosition(bar_x, bar_y, 11);
+fill_w_min = Math.Int(bar_w * 0.035);
+if (fill_w_min < 12)
+  {
+    fill_w_min = 12;
+  }
+
+boot_progress = 0.0;
+shown_progress = 0.0;
+last_w = -1;
+
+fun progress_callback(duration, progress)
+  {
+    if (progress > boot_progress)
+      {
+        boot_progress = progress;
+      }
+    if (boot_progress > 1.0)
+      {
+        boot_progress = 1.0;
+      }
+  }
+
+Plymouth.SetBootProgressFunction(progress_callback);
+
+fun refresh_callback()
+  {
+    # Si systemd no envia progreso, avanza suavemente hasta el 90 %.
+    if (boot_progress < 0.90)
+      {
+        boot_progress = boot_progress + 0.0035;
+        if (boot_progress > 0.90)
+          {
+            boot_progress = 0.90;
+          }
+      }
+    shown_progress = shown_progress + (boot_progress - shown_progress) * 0.14;
+    w = Math.Int(bar_w * shown_progress);
+    if (w < fill_w_min)
+      {
+        w = fill_w_min;
+      }
+    if (w > bar_w)
+      {
+        w = bar_w;
+      }
+    if (w != last_w)
+      {
+        fill_img = fill_orig.Scale(w, bar_h);
+        fill_sprite.SetImage(fill_img);
+        last_w = w;
+      }
+  }
+
+Plymouth.SetRefreshFunction(refresh_callback);

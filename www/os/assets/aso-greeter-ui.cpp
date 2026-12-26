@@ -1125,11 +1125,12 @@ static void draw_main(SkCanvas *c, float W, float H) {
 
     if (u.st.phase == "starting_session") {
         fill_round(c, cx - 200.0f, 320.0f, 400.0f, 2.0f, 1.0f, COL_VERDE);
+        draw_text(c, "Iniciando sesión", cx, 386.0f,
+                  TextStyle{30.0f, COL_NEGRO, true, 1, W - 100.0f, true});
         std::string who = u.st.approved_name.empty() ? "" : u.st.approved_name;
-        std::string msg = who.empty() ? "Entrando…" : "Entrando como " + who + "…";
-        draw_text(c, msg, cx, 384.0f, TextStyle{26.0f, COL_NEGRO, false, 1, W - 100.0f, true});
-        draw_text(c, "La sesión se iniciará en un momento.", cx, 418.0f,
-                  TextStyle{15.0f, COL_GRIS4, false, 1});
+        std::string msg = who.empty() ? "Preparando tu cuenta…" : "Entrando como " + who + "…";
+        draw_text(c, msg, cx, 424.0f,
+                  TextStyle{16.0f, COL_GRIS4, false, 1, W - 120.0f});
         return;
     }
     if (u.st.phase == "starting_session_error") {

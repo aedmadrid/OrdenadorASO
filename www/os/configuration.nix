@@ -9,6 +9,25 @@ let
   aso = pkgs.callPackage ./aso-login.nix { };
   apps = pkgs.callPackage ./aso-apps.nix { };
 
+  # Tema Plymouth de ASOLinux: logo Nokiko + barra de progreso estilo Apple.
+  plymouthTheme = pkgs.runCommand "aso-plymouth-theme" { } ''
+    mkdir -p $out/share/plymouth/themes/asolinux
+    cp ${./assets/plymouth/nokiko-logo.png} $out/share/plymouth/themes/asolinux/nokiko-logo.png
+    cp ${./assets/plymouth/bar-track.png} $out/share/plymouth/themes/asolinux/bar-track.png
+    cp ${./assets/plymouth/bar-fill.png} $out/share/plymouth/themes/asolinux/bar-fill.png
+    cp ${./assets/plymouth/asolinux.script} $out/share/plymouth/themes/asolinux/asolinux.script
+    cat > $out/share/plymouth/themes/asolinux/asolinux.plymouth <<EOF
+    [Plymouth Theme]
+    Name=ASOLinux
+    Description=ASOLinux Nokiko boot splash
+    ModuleName=script
+
+    [script]
+    ImageDir=$out/share/plymouth/themes/asolinux
+    ScriptFile=$out/share/plymouth/themes/asolinux/asolinux.script
+    EOF
+  '';
+
   # Mantenimiento automático mientras el PC está en el greeter sin uso:
   # limpia paquetes sueltos del nix store y comprueba/instala actualizaciones.
   greeterMaintenance = pkgs.writeShellScript "aso-greeter-maintenance" ''
@@ -99,8 +118,9 @@ in
   # Plymouth + arranque silencioso: splash de ASOLinux durante el inicio y
   # sin mensajes del kernel/initrd/systemd en pantalla.
   boot.plymouth.enable = true;
-  boot.plymouth.theme = "spinner";
-  boot.plymouth.logo = ./assets/aso-logo-plymouth.png;
+  boot.plymouth.theme = "asolinux";
+  boot.plymouth.themePackages = [ plymouthTheme ];
+  boot.plymouth.logo = ./assets/plymouth/nokiko-logo.png;
   boot.consoleLogLevel = 3;
   boot.kernelParams = [
     "quiet"
