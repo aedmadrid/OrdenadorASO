@@ -180,6 +180,15 @@ def ensure_dirs() -> None:
     os.chmod(STORAGE_DIR / "users", 0o700)
     os.chmod(archive_dir(), 0o700)
     os.chmod(HOMES_DIR, 0o711)
+    # Restos de sellados/descifrados interrumpidos por un corte de luz.
+    for stale in archive_dir().glob("*.tmp"):
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+    for stale_dir in STORAGE_DIR.glob("aso-*"):
+        if stale_dir.is_dir():
+            shutil.rmtree(stale_dir, ignore_errors=True)
     if not KEY_FILE.exists():
         KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
         KEY_FILE.write_text(hashlib.sha256(os.urandom(32)).hexdigest())
@@ -307,6 +316,63 @@ def encrypt_file(plain: Path, out: Path, profile_id: str) -> None:
             pass
         raise
 
+
+def encrypt_home_archive(home: Path, out: Path, profile_id: str) -> None:
+    """Empaqueta y cifra el home en un solo flujo (sin tar intermedio en disco)."""
+    enc_key, mac_key = derive_keys(profile_id)
+    iv = os.urandom(16)
+    header = ARCHIVE_MAGIC + iv
+    mac = hmac.new(mac_key, header, hashlib.sha256)
+    tmp = out.with_suffix(out.suffix + ".tmp")
+    tar_cmd = ["tar", "--zstd", "-cf", "-", "-C", str(home)]
+    for pattern in TAR_EXCLUDES:
+        tar_cmd.append(f"--exclude={pattern}")
+    tar_cmd.append(".")
+    tar_proc: subprocess.Popen[bytes] | None = None
+    enc_proc: subprocess.Popen[bytes] | None = None
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(header)
+            tar_proc = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            assert tar_proc.stdout is not None
+            enc_proc = subprocess.Popen(
+                ["openssl", "enc", "-aes-256-ctr", "-K", enc_key, "-iv", iv.hex()],
+                stdin=tar_proc.stdout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            tar_proc.stdout.close()
+            assert enc_proc.stdout is not None
+            while True:
+                chunk = enc_proc.stdout.read(1024 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                mac.update(chunk)
+            enc_err = enc_proc.stderr.read().decode() if enc_proc.stderr else ""
+            tar_err = tar_proc.stderr.read().decode() if tar_proc.stderr else ""
+            rc_enc = enc_proc.wait()
+            rc_tar = tar_proc.wait()
+            if rc_tar != 0:
+                raise RuntimeError(f"tar falló: {tar_err.strip()}")
+            if rc_enc != 0:
+                raise RuntimeError(f"openssl cifrado falló: {enc_err.strip()}")
+            fh.write(mac.digest())
+        os.chmod(tmp, 0o600)
+        tmp.replace(out)
+    except Exception:
+        for proc in (enc_proc, tar_proc):
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait()
+                except Exception:
+                    pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 def decrypt_file(src: Path, out: Path, profile_id: str) -> None:
     """Descifra en streaming (sin cargar el archivo entero en memoria)."""
@@ -762,19 +828,18 @@ def seal_user(profile_id: str, force: bool = False) -> bool:
             return False
         if not force and user_active(local_user):
             return False
-        tmpdir = Path(tempfile.mkdtemp(prefix="aso-seal-", dir=str(STORAGE_DIR)))
-        try:
-            tar_path = tmpdir / "home.tar.zst"
-            make_home_tar(home, tar_path)
-            encrypt_file(tar_path, archive_file(local_user), profile_id)
-            remove_linux_account(local_user)
-            meta["sealed"] = True
-            meta["last_seen"] = now_iso()
-            write_meta(meta)
-            log(f"datos cifrados y cuenta local retirada: {local_user}")
-            return True
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
+        arch = archive_file(local_user)
+        # El home actual es la fuente de verdad: liberar la copia cifrada
+        # anterior antes de crear la nueva evita llenar discos pequeños.
+        if arch.exists():
+            arch.unlink(missing_ok=True)
+        encrypt_home_archive(home, arch, profile_id)
+        remove_linux_account(local_user)
+        meta["sealed"] = True
+        meta["last_seen"] = now_iso()
+        write_meta(meta)
+        log(f"datos cifrados y cuenta local retirada: {local_user}")
+        return True
 
 
 def open_local_archive(profile_id: str, username: str, display_name: str) -> str:
