@@ -309,28 +309,60 @@ def encrypt_file(plain: Path, out: Path, profile_id: str) -> None:
 
 
 def decrypt_file(src: Path, out: Path, profile_id: str) -> None:
+    """Descifra en streaming (sin cargar el archivo entero en memoria)."""
     enc_key, mac_key = derive_keys(profile_id)
-    raw = src.read_bytes()
-    if len(raw) < len(ARCHIVE_MAGIC) + 16 + 32 or not raw.startswith(ARCHIVE_MAGIC):
+    header_len = len(ARCHIVE_MAGIC) + 16
+    size = src.stat().st_size
+    if size < header_len + 32:
         raise RuntimeError("archivo cifrado con formato inválido")
-    header = raw[: len(ARCHIVE_MAGIC) + 16]
-    iv = header[len(ARCHIVE_MAGIC):]
-    ciphertext = raw[len(header):-32]
-    stored_mac = raw[-32:]
-    expected_mac = hmac.new(mac_key, header, hashlib.sha256)
-    expected_mac.update(ciphertext)
-    if not hmac.compare_digest(stored_mac, expected_mac.digest()):
-        raise RuntimeError("clave de cluster incorrecta o archivo dañado")
-    proc = subprocess.run(
-        ["openssl", "enc", "-d", "-aes-256-ctr", "-K", enc_key, "-iv", iv.hex()],
-        input=ciphertext,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"openssl descifrado falló: {proc.stderr.decode().strip()}")
-    out.write_bytes(proc.stdout)
-
+    cipher_len = size - header_len - 32
+    mac = hmac.new(mac_key, b"", hashlib.sha256)
+    tmp = out.with_suffix(out.suffix + ".tmp")
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        with open(src, "rb") as fh, open(tmp, "wb") as out_fh:
+            header = fh.read(header_len)
+            if len(header) != header_len or not header.startswith(ARCHIVE_MAGIC):
+                raise RuntimeError("archivo cifrado con formato inválido")
+            iv = header[len(ARCHIVE_MAGIC):]
+            mac.update(header)
+            proc = subprocess.Popen(
+                ["openssl", "enc", "-d", "-aes-256-ctr", "-K", enc_key, "-iv", iv.hex()],
+                stdin=subprocess.PIPE,
+                stdout=out_fh,
+                stderr=subprocess.PIPE,
+            )
+            assert proc.stdin is not None
+            try:
+                remaining = cipher_len
+                while remaining > 0:
+                    chunk = fh.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        raise RuntimeError("archivo cifrado truncado")
+                    remaining -= len(chunk)
+                    mac.update(chunk)
+                    proc.stdin.write(chunk)
+                proc.stdin.close()
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                raise
+            stored_mac = fh.read(32)
+            stderr = proc.stderr.read().decode() if proc.stderr else ""
+            if proc.wait() != 0:
+                raise RuntimeError(f"openssl descifrado falló: {stderr.strip()}")
+        if len(stored_mac) != 32 or not hmac.compare_digest(stored_mac, mac.digest()):
+            raise RuntimeError("clave de cluster incorrecta o archivo dañado")
+        os.chmod(tmp, 0o600)
+        tmp.replace(out)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 def make_home_tar(home: Path, tar_path: Path) -> None:
     cmd = ["tar", "--zstd", "-cf", str(tar_path), "-C", str(home)]
