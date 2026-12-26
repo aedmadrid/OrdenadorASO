@@ -10,8 +10,8 @@
 #   --disco /dev/XXX     disco a formatear (OBLIGATORIO; se borra todo)
 #   --nombre NOMBRE      hostname del PC (por defecto asolinux)
 #   --clave /ruta/key    copia esta cluster.key a /etc/aso-roaming/cluster.key
-#   --comprobar-sectores analiza los sectores (prueba destructiva) y marca los
-#                        dañados en los sistemas de archivos para no usarlos
+#   --comprobar-sectores analiza los sectores en lectura (no destructivo) y
+#                        marca los dañados en los sistemas de archivos para no usarlos
 #   --si                 no pedir confirmación de borrado
 #
 # Particiona en GPT: ESP 512 MiB, raíz ext4 35 % (máx. 30 GiB) y /ASO ext4
@@ -97,17 +97,17 @@ fi
 if [ "$CHECK_SECTORS" -eq 1 ]; then
   command -v badblocks >/dev/null || die "falta badblocks (paquete e2fsprogs)"
   BB="$(mktemp -d /tmp/aso-badblocks.XXXXXX)"
-  log "Analizando sectores del disco (prueba destructiva; puede tardar mucho)..."
+  log "Analizando sectores del disco en lectura (una pasada, no destructiva; puede tardar)..."
   if command -v smartctl >/dev/null; then
     smartctl -H -A "$DISK" > "$BB/smart.txt" 2>&1 || true
     grep -E "SMART overall-health|Reallocated_Sector_Ct|Current_Pending_Sector|Offline_Uncorrectable|Power_On_Hours" "$BB/smart.txt" 2>/dev/null || true
   fi
   log "Comprobando la ESP (marcando sectores dañados)..."
   mkfs.fat -F 32 -n ESP -c "$P1" >/dev/null
-  log "Comprobando la raíz (badblocks -b 4096 -wsv)..."
-  badblocks -b 4096 -wsv -o "$BB/root.txt" "$P2" || true
-  log "Comprobando /ASO (badblocks -b 4096 -wsv)..."
-  badblocks -b 4096 -wsv -o "$BB/aso.txt" "$P3" || true
+  log "Comprobando la raíz (badblocks -b 4096 -sv)..."
+  badblocks -b 4096 -sv -o "$BB/root.txt" "$P2" || true
+  log "Comprobando /ASO (badblocks -b 4096 -sv)..."
+  badblocks -b 4096 -sv -o "$BB/aso.txt" "$P3" || true
   ROOT_BAD="$(wc -l < "$BB/root.txt" 2>/dev/null || echo 0)"
   ASO_BAD="$(wc -l < "$BB/aso.txt" 2>/dev/null || echo 0)"
   log "Sectores dañados encontrados: raíz=$ROOT_BAD, /ASO=$ASO_BAD (se aislarán)"

@@ -6,8 +6,8 @@
 # Uso (como root, arrancando desde este disco):
 #   /etc/aso-instalador/instalar.sh --disco /dev/sdX --nombre mi-equipo [--si] [--comprobar-sectores]
 #
-# --comprobar-sectores: prueba destructiva del disco con badblocks y formatea
-# marcando los sectores dañados para que no se usen.
+# --comprobar-sectores: comprueba la superficie del disco en modo lectura
+# (badblocks) y formatea marcando los sectores dañados para que no se usen.
 #
 set -euo pipefail
 export PATH=/run/current-system/sw/bin:/run/wrappers/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -51,7 +51,7 @@ if [ "$NO_ARGS" -eq 1 ] && [ "$CHECK_SECTORS" -eq 0 ] && [ -t 0 ]; then
   echo "================================================================"
   echo ""
   echo "  1) Instalar ASOLinux"
-  echo "  2) Verificar disco físico, aislar sectores malos e instalar"
+  echo "  2) Verificar disco físico (lectura), aislar sectores malos e instalar"
   echo "  3) Salir"
   echo ""
   printf "Opción [1]: "
@@ -136,12 +136,13 @@ BB=""
 if [ "$CHECK_SECTORS" -eq 1 ]; then
   command -v badblocks >/dev/null || die "falta badblocks (e2fsprogs)"
   BB="$(mktemp -d /tmp/aso-badblocks.XXXXXX)"
-  log "Verificando el disco físico $DISK (prueba destructiva; puede tardar mucho)..."
+  log "Verificando el disco físico $DISK en lectura (una pasada, no destructiva; en discos grandes puede tardar)..."
   if command -v smartctl >/dev/null; then
     smartctl -H -A "$DISK" > "$BB/smart.txt" 2>&1 || true
     grep -E "SMART overall-health|Reallocated_Sector_Ct|Current_Pending_Sector|Offline_Uncorrectable|Power_On_Hours" "$BB/smart.txt" 2>/dev/null || true
   fi
-  badblocks -b 4096 -wsv -o "$BB/disk.txt" "$DISK" || true
+  : > "$BB/disk.txt"
+  badblocks -b 4096 -sv -o "$BB/disk.txt" "$DISK" || true
   DISK_BAD="$(wc -l < "$BB/disk.txt" 2>/dev/null || echo 0)"
   log "Sectores dañados detectados en el disco: $DISK_BAD"
 fi
@@ -165,6 +166,7 @@ for i in $(seq 1 20); do [ -b "$P1" ] && [ -b "$P2" ] && [ -b "$P3" ] && break; 
 filter_blocks() {
   local src="$1" start_sec="$2" size_sec="$3" out="$4"
   : > "$out"
+  [ -f "$src" ] || return 0
   local start_blk=$((start_sec / 8))
   local end_blk=$(((start_sec + size_sec + 7) / 8))
   while IFS= read -r b; do
