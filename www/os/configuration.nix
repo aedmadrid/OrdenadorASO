@@ -129,7 +129,8 @@ in
     "udev.log_priority=3"
     "rd.udev.log_level=3"
     "vt.global_cursor_default=0"
-    "systemd.show_status=auto"
+    "plymouth.ignore-serial-consoles"
+    "systemd.show_status=0"
   ];
   # El greeter espera a que Plymouth suelte la pantalla antes de dibujar.
   systemd.services.greetd = {
