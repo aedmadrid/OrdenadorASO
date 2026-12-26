@@ -199,7 +199,7 @@ def activate_user(user: dict[str, Any]) -> None:
     username = str(user.get("username") or "")
     full_name = " ".join(x for x in (user.get("nombre"), user.get("apellido")) if x).strip() or username
     started = time.monotonic()
-    log(f"preparando cuenta {local_user} ({username})…")
+    log(f"preparando cuenta {profile_id} ({username})…")
     res = control_request(
         {"action": "prepare", "profile_id": profile_id, "username": username, "name": full_name},
         timeout=600,
