@@ -145,7 +145,11 @@ in
     after = [ "systemd-vconsole-setup.service" ];
     serviceConfig = {
       Type = "oneshot";
-      ExecStart = "${pkgs.bash}/bin/bash -c 'for t in /dev/tty1 /dev/tty2; do printf "\\033[2J\\033[H\\033[3J" > "$t" 2>/dev/null || true; done'";
+      ExecStart = "${pkgs.writeShellScript "aso-clear-console" ''
+        for t in /dev/tty1 /dev/tty2; do
+          printf '\\033[2J\\033[H\\033[3J' > "$t" 2>/dev/null || true
+        done
+      ''}";
     };
   };
   aso.refind.enable = true;
