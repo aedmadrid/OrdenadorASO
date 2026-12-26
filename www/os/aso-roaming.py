@@ -707,12 +707,14 @@ def ensure_home_ownership(local_user: str) -> None:
         return
     for root, dirs, files in os.walk(home):
         try:
-            os.chown(root, pw.pw_uid, pw.pw_gid)
+            os.lchown(root, pw.pw_uid, pw.pw_gid)
         except OSError:
             pass
+        # lchown: los symlinks (p. ej. ~/algo -> /) nunca deben cambiar el
+        # propietario de su destino.
         for item in dirs + files:
             try:
-                os.chown(os.path.join(root, item), pw.pw_uid, pw.pw_gid)
+                os.lchown(os.path.join(root, item), pw.pw_uid, pw.pw_gid)
             except OSError:
                 pass
 
