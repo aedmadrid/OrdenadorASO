@@ -859,10 +859,20 @@ def seal_user(profile_id: str, force: bool = False) -> bool:
         if not force and user_active(local_user):
             return False
         arch = archive_file(local_user)
-        # El home actual es la fuente de verdad: liberar la copia cifrada
-        # anterior antes de crear la nueva evita llenar discos pequeños.
-        if arch.exists():
-            arch.unlink(missing_ok=True)
+        # Conservar la copia anterior hasta que la nueva esté completa: si se
+        # interrumpe el sellado (corte de luz, apagado forzado) no se pierde.
+        try:
+            old_size = arch.stat().st_size if arch.exists() else 0
+        except OSError:
+            old_size = 0
+        need = max(old_size, 512 * 1024 * 1024) + 64 * 1024 * 1024
+        try:
+            free = shutil.disk_usage(STORAGE_DIR).free
+        except OSError:
+            free = 0
+        if free < need:
+            log(f"espacio insuficiente para sellar {local_user} (libre={free}, necesita~{need}); se conserva la copia anterior")
+            return False
         encrypt_home_archive(home, arch, profile_id)
         remove_linux_account(local_user)
         meta["sealed"] = True
@@ -1638,6 +1648,9 @@ class ControlHandler(socketserver.StreamRequestHandler):
                     str(req.get("name", "")),
                     str(req.get("avatar_path", "")),
                 )
+            except Exception as exc:  # noqa: BLE001
+                log(f"error preparando sesión: {exc}")
+                res = {"ok": False, "error": f"No se pudo abrir tu copia de datos cifrada ({exc})."}
             finally:
                 with PREPARE_LOCK:
                     PREPARE_ACTIVE -= 1
