@@ -98,31 +98,37 @@ let
     # Los logs de la sesión (compositor, cutefish-session...) no deben escribirse
     # en la tty del greeter: al cerrar sesión se verían en la consola de fondo.
     exec </dev/null >/dev/null 2>&1
-    # Primera apertura de la cuenta: vídeo de bienvenida a pantalla completa.
-    INTRO_MARKER="$HOME/.config/aso-intro-done"
-    if [ ! -e "$INTRO_MARKER" ]; then
-      ${pkgs.coreutils}/bin/mkdir -p "$HOME/.config" 2>/dev/null || true
-      ${pkgs.coreutils}/bin/timeout 25 ${pkgs.cage}/bin/cage -- \
-        ${pkgs.mpv}/bin/mpv --no-config --really-quiet --no-terminal --fs --no-border \
-          --no-osc --no-input-default-bindings --force-window=yes --keepaspect=yes --panscan=0 \
-          --vo=gpu --gpu-context=wayland --hwdec=auto --ao=alsa --audio-fallback-to-null=yes \
-          --save-position-on-quit=no ${./assets/aso-intro.mp4} >/dev/null 2>&1 || true
-      ${pkgs.coreutils}/bin/touch "$INTRO_MARKER" 2>/dev/null || true
-    fi
     # Entradas .desktop de apps web antes de que arranque el dock/launchpad.
     buscar-e-instalar --ensure-web-apps || true
-    # Abrir Helium automáticamente en cuanto el escritorio esté disponible.
-    (
-      _wd="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-      _i=0
-      while [ "$_i" -lt 150 ] && [ ! -S "$_wd/cutefish-0" ]; do
-        sleep 0.1
-        _i=$((_i + 1))
-      done
-      sleep 2
-      WAYLAND_DISPLAY="''${WAYLAND_DISPLAY:-cutefish-0}" ${pkgs.bash}/bin/bash -c 'exec helium' >/dev/null 2>&1 &
-    ) &
-    ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session
+    WD="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    export XDG_RUNTIME_DIR="$WD"
+    # Arrancar primero el escritorio: queda ya cargado detrás del vídeo.
+    ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session &
+    CUTEFISH_PID=$!
+    _i=0
+    while [ "$_i" -lt 150 ] && [ ! -S "$WD/cutefish-0" ]; do
+      sleep 0.1
+      _i=$((_i + 1))
+    done
+    sleep 2
+    # Primera apertura de la cuenta: vídeo de bienvenida cubriendo todo
+    # (como background-size: cover) sobre el escritorio ya iniciado.
+    INTRO_MARKER="$HOME/.config/aso-intro-done"
+    if [ ! -e "$INTRO_MARKER" ] && kill -0 "$CUTEFISH_PID" 2>/dev/null; then
+      ${pkgs.coreutils}/bin/mkdir -p "$HOME/.config" 2>/dev/null || true
+      WAYLAND_DISPLAY=cutefish-0 ${pkgs.coreutils}/bin/timeout 25 ${pkgs.mpv}/bin/mpv \
+        --no-config --really-quiet --no-terminal --fs --no-border --no-osc \
+        --no-input-default-bindings --force-window=yes --keepaspect=yes --panscan=1.0 \
+        --video-unscaled=no --background-color='#040406' \
+        --vo=gpu --gpu-context=wayland --hwdec=auto --ao=alsa --audio-fallback-to-null=yes \
+        --save-position-on-quit=no ${./assets/aso-intro.mp4} >/dev/null 2>&1 || true
+      ${pkgs.coreutils}/bin/touch "$INTRO_MARKER" 2>/dev/null || true
+    fi
+    # Abrir Helium automáticamente (después del vídeo si aplica).
+    if kill -0 "$CUTEFISH_PID" 2>/dev/null; then
+      WAYLAND_DISPLAY=cutefish-0 ${pkgs.bash}/bin/bash -c 'exec helium' >/dev/null 2>&1 &
+    fi
+    wait "$CUTEFISH_PID"
     status=$?
     ${pkgs.python3}/bin/python3 ${./aso-session-end.py} || true
     exit $status
