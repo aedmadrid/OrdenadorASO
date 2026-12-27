@@ -102,17 +102,18 @@ let
     buscar-e-instalar --ensure-web-apps || true
     WD="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     export XDG_RUNTIME_DIR="$WD"
-    # Arrancar primero el escritorio: queda ya cargado detrás del vídeo.
+    # Arrancar el escritorio en segundo plano; el vídeo de bienvenida se
+    # muestra en cuanto el compositor acepta clientes y el escritorio termina
+    # de cargarse por debajo mientras el vídeo se reproduce.
     ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session &
     CUTEFISH_PID=$!
     _i=0
-    while [ "$_i" -lt 150 ] && [ ! -S "$WD/cutefish-0" ]; do
-      sleep 0.1
+    while [ "$_i" -lt 750 ] && [ ! -S "$WD/cutefish-0" ]; do
+      sleep 0.02
       _i=$((_i + 1))
     done
-    sleep 2
     # Primera apertura de la cuenta: vídeo de bienvenida cubriendo todo
-    # (como background-size: cover) sobre el escritorio ya iniciado.
+    # (como background-size: cover) mientras el escritorio carga detrás.
     INTRO_MARKER="$HOME/.config/aso-intro-done"
     if [ ! -e "$INTRO_MARKER" ] && kill -0 "$CUTEFISH_PID" 2>/dev/null; then
       ${pkgs.coreutils}/bin/mkdir -p "$HOME/.config" 2>/dev/null || true
@@ -121,8 +122,13 @@ let
         --no-input-default-bindings --force-window=yes --keepaspect=yes --panscan=1.0 \
         --video-unscaled=no --background-color='#040406' \
         --vo=gpu --gpu-context=wayland --hwdec=auto --ao=alsa --audio-fallback-to-null=yes \
-        --save-position-on-quit=no ${./assets/aso-intro.mp4} >/dev/null 2>&1 || true
+        --save-position-on-quit=no ${./assets/aso-intro.mp4} >/dev/null 2>&1 &
+      MPV_PID=$!
+      sleep 1
+      wait "$MPV_PID" 2>/dev/null || true
       ${pkgs.coreutils}/bin/touch "$INTRO_MARKER" 2>/dev/null || true
+    else
+      sleep 1.5
     fi
     # Abrir Helium automáticamente (después del vídeo si aplica).
     if kill -0 "$CUTEFISH_PID" 2>/dev/null; then
