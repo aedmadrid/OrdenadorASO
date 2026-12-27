@@ -64,6 +64,15 @@ stdenv.mkDerivation (finalAttrs: {
     substituteInPlace cutefish-services/schedule/scheduleutils.cpp \
       --replace-fail '{"/usr/share/zoneinfo/zone1970.tab", "/usr/share/zoneinfo/zone.tab"}' \
         '{"${tzdata}/share/zoneinfo/zone1970.tab", "${tzdata}/share/zoneinfo/zone.tab"}'
+    # ASOLinux: permite retrasar el arranque del shell/escritorio mientras se
+    # muestra el vídeo de bienvenida (ASO_DESKTOP_DELAY_MS).
+    substituteInPlace session/processmanager.cpp \
+      --replace-fail '    m_compositorReady = true;' '    m_compositorReady = true;
+    if (const char *asoDelay = std::getenv("ASO_DESKTOP_DELAY_MS")) {
+        const int asoMs = std::atoi(asoDelay);
+        if (asoMs > 0)
+            ::usleep(static_cast<useconds_t>(asoMs) * 1000);
+    }'
   '';
 
   nativeBuildInputs = [

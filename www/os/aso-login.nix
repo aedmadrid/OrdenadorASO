@@ -102,29 +102,36 @@ let
     buscar-e-instalar --ensure-web-apps || true
     WD="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     export XDG_RUNTIME_DIR="$WD"
-    # Arrancar el escritorio en segundo plano; el vídeo de bienvenida se
-    # muestra en cuanto el compositor acepta clientes y el escritorio termina
-    # de cargarse por debajo mientras el vídeo se reproduce.
-    ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session &
+    INTRO_MARKER="$HOME/.config/aso-intro-done"
+    INTRO_NEEDED=0
+    if [ ! -e "$INTRO_MARKER" ]; then
+      INTRO_NEEDED=1
+    fi
+    # Arrancar el compositor y, si hay vídeo de bienvenida, retrasar 1 s el
+    # shell/escritorio: el vídeo aparece primero y el escritorio carga por
+    # debajo mientras se reproduce.
+    if [ "$INTRO_NEEDED" -eq 1 ]; then
+      ASO_DESKTOP_DELAY_MS=1000 ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session &
+    else
+      ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session &
+    fi
     CUTEFISH_PID=$!
     _i=0
     while [ "$_i" -lt 750 ] && [ ! -S "$WD/cutefish-0" ]; do
-      sleep 0.02
+      sleep 0.01
       _i=$((_i + 1))
     done
     # Primera apertura de la cuenta: vídeo de bienvenida cubriendo todo
-    # (como background-size: cover) mientras el escritorio carga detrás.
-    INTRO_MARKER="$HOME/.config/aso-intro-done"
-    if [ ! -e "$INTRO_MARKER" ] && kill -0 "$CUTEFISH_PID" 2>/dev/null; then
+    # (como background-size: cover) antes de que se dibuje el escritorio.
+    if [ "$INTRO_NEEDED" -eq 1 ] && kill -0 "$CUTEFISH_PID" 2>/dev/null; then
       ${pkgs.coreutils}/bin/mkdir -p "$HOME/.config" 2>/dev/null || true
       WAYLAND_DISPLAY=cutefish-0 ${pkgs.coreutils}/bin/timeout 25 ${pkgs.mpv}/bin/mpv \
         --no-config --really-quiet --no-terminal --fs --no-border --no-osc \
-        --no-input-default-bindings --force-window=yes --keepaspect=yes --panscan=1.0 \
+        --no-input-default-bindings --keepaspect=yes --panscan=1.0 \
         --video-unscaled=no --background-color='#040406' \
         --vo=gpu --gpu-context=wayland --hwdec=auto --ao=alsa --audio-fallback-to-null=yes \
         --save-position-on-quit=no ${./assets/aso-intro.mp4} >/dev/null 2>&1 &
       MPV_PID=$!
-      sleep 1
       wait "$MPV_PID" 2>/dev/null || true
       ${pkgs.coreutils}/bin/touch "$INTRO_MARKER" 2>/dev/null || true
     else
