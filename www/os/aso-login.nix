@@ -113,7 +113,7 @@ let
     buscar-e-instalar --ensure-web-apps || true
     # Abrir Helium automáticamente en cuanto el escritorio esté disponible.
     (
-      _wd="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+      _wd="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
       _i=0
       while [ "$_i" -lt 150 ] && [ ! -S "$_wd/cutefish-0" ]; do
         sleep 0.1
