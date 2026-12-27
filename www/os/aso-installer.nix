@@ -40,12 +40,51 @@ let
     echo "================================================================"
     echo ""
 
+    AUTO=0
     CHECK_ARGS=()
     for arg in $(cat /proc/cmdline); do
-      if [ "$arg" = "aso.installer.check=1" ]; then
-        CHECK_ARGS=(--comprobar-sectores)
-      fi
+      case "$arg" in
+        aso.installer.auto=1) AUTO=1 ;;
+        aso.installer.check=1) CHECK_ARGS=(--comprobar-sectores) ;;
+      esac
     done
+    if [ "$AUTO" -eq 1 ]; then
+      echo "  MODO AUTOMÁTICO: se instalará en /dev/sda"
+      echo "  ATENCIÓN: se BORRA TODO /dev/sda sin pedir confirmación."
+      echo ""
+      if [ ! -b /dev/sda ]; then
+        echo "ERROR: no existe /dev/sda en este equipo."
+        echo "Pulsa Enter para apagar el ordenador..."
+        read -r _ || true
+        systemctl poweroff || true
+        exit 1
+      fi
+      lsblk -d -o NAME,SIZE,MODEL /dev/sda 2>/dev/null | sed 's/^/  /'
+      echo ""
+      NAME=""
+      while true; do
+        read -r -p "Nombre del equipo (hostname, ej. aula-01): " NAME || NAME=""
+        NAME="$(printf '%s' "$NAME" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+        if [[ "$NAME" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then break; fi
+        echo "Nombre inválido: usa minúsculas, números y guiones (máx. 32)."
+      done
+      echo ""
+      echo "Iniciando instalación automática en /dev/sda como '$NAME'..."
+      /etc/aso-instalador/instalar.sh --disco /dev/sda --nombre "$NAME" --si "''${CHECK_ARGS[@]}"
+      rc=$?
+      echo ""
+      if [ "$rc" -eq 0 ]; then
+        echo "Instalación automática completada en /dev/sda ($NAME)."
+        echo "Ya puedes retirar el disco instalador y reiniciar el equipo."
+      else
+        echo "El instalador automático terminó con error (código $rc)."
+      fi
+      echo "Pulsa Enter para apagar el ordenador..."
+      read -r _ || true
+      systemctl poweroff || true
+      exit "$rc"
+    fi
+
     /etc/aso-instalador/instalar.sh "''${CHECK_ARGS[@]}"
     rc=$?
     echo ""

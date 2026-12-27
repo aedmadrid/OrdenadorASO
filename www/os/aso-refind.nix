@@ -138,6 +138,8 @@ let
             lines.append("}")
 
         installer_entry("Instalar ASOLinux", "aso.installer=1")
+        installer_entry("Instalar ASOLinux (auto en sda)",
+                        "aso.installer=1 aso.installer.auto=1")
         installer_entry("Instalar ASOLinux (analizar sectores)",
                         "aso.installer=1 aso.installer.check=1")
     if tools and installer_source is not None:
