@@ -95,6 +95,9 @@ let
     export MALLOC_ARENA_MAX=2
     export MALLOC_TRIM_THRESHOLD_=65536
     export MALLOC_MMAP_THRESHOLD_=131072
+    # Los logs de la sesión (compositor, cutefish-session...) no deben escribirse
+    # en la tty del greeter: al cerrar sesión se verían en la consola de fondo.
+    exec </dev/null >/dev/null 2>&1
     # Entradas .desktop de apps web antes de que arranque el dock/launchpad.
     buscar-e-instalar --ensure-web-apps || true
     ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session

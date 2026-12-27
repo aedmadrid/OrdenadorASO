@@ -1723,8 +1723,19 @@ class SessionEndHandler(socketserver.StreamRequestHandler):
                 except KeyError:
                     guest_uid = None
         if meta:
-            seal_user(meta["profile_id"], force=True)
-            log(f"sesión terminada: {meta['local_user']}")
+            # Cifrar en segundo plano: cerrar sesión debe devolver el greeter
+            # al instante, sin dejar la pantalla de consola mientras se sella.
+            profile_id = str(meta["profile_id"])
+            local_user = str(meta["local_user"])
+
+            def _seal_after_logout() -> None:
+                try:
+                    seal_user(profile_id, force=True)
+                    log(f"sesión terminada: {local_user}")
+                except Exception as exc:  # noqa: BLE001
+                    log(f"error sellando al cerrar sesión ({local_user}): {exc}")
+
+            threading.Thread(target=_seal_after_logout, daemon=True).start()
         elif guest_uid is not None and peer_uid == guest_uid:
             log("sesión de invitado terminada; limpiando")
             def _cleanup_guest_delayed() -> None:
