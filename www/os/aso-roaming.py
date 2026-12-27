@@ -1734,10 +1734,13 @@ class SessionEndHandler(socketserver.StreamRequestHandler):
             peer_uid = struct.unpack("3i", self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))[1]
         except Exception:
             return
+        req: dict[str, Any] = {}
         try:
             raw = self.rfile.readline(4096)
             if raw:
-                json.loads(raw.decode() or "{}")
+                parsed = json.loads(raw.decode() or "{}")
+                if isinstance(parsed, dict):
+                    req = parsed
         except Exception:
             pass
         with LOCK:
@@ -1748,6 +1751,35 @@ class SessionEndHandler(socketserver.StreamRequestHandler):
                     guest_uid = pwd.getpwnam(GUEST_USER).pw_uid
                 except KeyError:
                     guest_uid = None
+        action = str(req.get("action") or "session_end")
+        if action == "destroy_account":
+            res: dict[str, Any]
+            if meta:
+                profile_id = str(meta["profile_id"])
+                local_user = str(meta["local_user"])
+
+                def _destroy_local_account() -> None:
+                    time.sleep(0.25)
+                    try:
+                        with LOCK:
+                            purge_local(profile_id)
+                        log(f"cuenta local destruida: {local_user}")
+                    except Exception as exc:  # noqa: BLE001
+                        log(f"error destruyendo cuenta local ({local_user}): {exc}")
+
+                threading.Thread(target=_destroy_local_account, daemon=True).start()
+                res = {"ok": True}
+            elif guest_uid is not None and peer_uid == guest_uid:
+                res = {"ok": True}
+                threading.Thread(target=cleanup_guest_session, daemon=True).start()
+            else:
+                res = {"ok": False, "error": "cuenta_local_no_encontrada"}
+            try:
+                self.wfile.write(json.dumps(res).encode() + b"\n")
+                self.wfile.flush()
+            except Exception:
+                pass
+            return
         if meta:
             # Cifrar en segundo plano: cerrar sesión debe devolver el greeter
             # al instante, sin dejar la pantalla de consola mientras se sella.
@@ -1768,6 +1800,11 @@ class SessionEndHandler(socketserver.StreamRequestHandler):
                 time.sleep(1.0)
                 cleanup_guest_session()
             threading.Thread(target=_cleanup_guest_delayed, daemon=True).start()
+        try:
+            self.wfile.write(b'{"ok":true}\n')
+            self.wfile.flush()
+        except Exception:
+            pass
 
 
 class SessionEndServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):

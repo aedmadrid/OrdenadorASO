@@ -98,12 +98,58 @@ let
     # Los logs de la sesión (compositor, cutefish-session...) no deben escribirse
     # en la tty del greeter: al cerrar sesión se verían en la consola de fondo.
     exec </dev/null >/dev/null 2>&1
+    # Primera apertura de la cuenta: vídeo de bienvenida a pantalla completa.
+    INTRO_MARKER="$HOME/.config/aso-intro-done"
+    if [ ! -e "$INTRO_MARKER" ]; then
+      ${pkgs.coreutils}/bin/mkdir -p "$HOME/.config" 2>/dev/null || true
+      ${pkgs.coreutils}/bin/timeout 25 ${pkgs.cage}/bin/cage -- \
+        ${pkgs.mpv}/bin/mpv --no-config --really-quiet --no-terminal --fs --no-border \
+          --no-osc --no-input-default-bindings --force-window=yes --keepaspect=yes --panscan=0 \
+          --vo=gpu --gpu-context=wayland --hwdec=auto --ao=alsa --audio-fallback-to-null=yes \
+          --save-position-on-quit=no ${./assets/aso-intro.mp4} >/dev/null 2>&1 || true
+      ${pkgs.coreutils}/bin/touch "$INTRO_MARKER" 2>/dev/null || true
+    fi
     # Entradas .desktop de apps web antes de que arranque el dock/launchpad.
     buscar-e-instalar --ensure-web-apps || true
     ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session
     status=$?
     ${pkgs.python3}/bin/python3 ${./aso-session-end.py} || true
     exit $status
+  '';
+
+  # Destruye la cuenta local actual (home, usuario Linux, copia cifrada y
+  # metadatos) y cierra la sesión para volver al greeter.
+  aso-destroy-user = pkgs.writeScriptBin "aso-destroy-user" ''
+    #!${pkgs.runtimeShell}
+    if [ "''${1:-}" != "--si" ] && [ -t 0 ]; then
+      printf "Esto destruirá tu usuario y todos sus datos locales y cerrará la sesión. ¿Continuar? [s/N]: "
+      read -r ans || ans=""
+      case "$ans" in
+        s|S|si|SI|sí|Sí) ;;
+        *) echo "Cancelado."; exit 0 ;;
+      esac
+    fi
+    export PATH=${lib.makeBinPath [ pkgs.python3 ]}
+    python3 - <<'PY'
+import json, socket, sys
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    sock.connect("/run/aso-roaming/session.sock")
+    sock.sendall(json.dumps({"action": "destroy_account"}).encode() + b"\n")
+    sock.shutdown(socket.SHUT_WR)
+    data = sock.recv(4096)
+except OSError as exc:
+    print(f"No se pudo contactar con ASO roaming: {exc}", file=sys.stderr)
+    sys.exit(1)
+try:
+    res = json.loads(data.decode() or "{}")
+except Exception:
+    res = {}
+if not res.get("ok"):
+    print("No se pudo destruir la cuenta local.", file=sys.stderr)
+    sys.exit(1)
+print("Cuenta local destruida. Cerrando sesión…")
+PY
   '';
 
   aso-greeter = pkgs.writeScriptBin "aso-greeter" ''
@@ -157,5 +203,5 @@ let
   '';
 in
 {
-  inherit aso-roaming aso-greeter aso-session aso-update aso-root-gui aso-root-tty aso-greeter-ui;
+  inherit aso-roaming aso-greeter aso-session aso-update aso-root-gui aso-root-tty aso-greeter-ui aso-destroy-user;
 }

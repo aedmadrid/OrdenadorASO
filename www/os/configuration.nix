@@ -349,6 +349,7 @@ in
     apps.buscar-e-instalar
     apps.aso-buscar-data
     apps.aso-hotkey
+    aso.aso-destroy-user
     appimage-run
     (lib.hiPrio apps.aso-branding)
     (lib.hiPrio apps.aso-hidden-apps)
