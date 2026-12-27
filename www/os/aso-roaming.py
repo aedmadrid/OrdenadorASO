@@ -719,6 +719,34 @@ def ensure_home_ownership(local_user: str) -> None:
                 pass
 
 
+def install_avatar(local_user: str, avatar_path: str) -> None:
+    """Copia la foto de VerificASO al home del usuario como ~/.face."""
+    if not avatar_path:
+        return
+    try:
+        data = Path(avatar_path).read_bytes()
+    except OSError:
+        return
+    if len(data) > 3 * 1024 * 1024 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return
+    home = home_of(local_user)
+    if not home.exists():
+        return
+    try:
+        pw = pwd.getpwnam(local_user)
+    except KeyError:
+        return
+    dest = home / ".face"
+    try:
+        if dest.is_symlink() or dest.is_file():
+            dest.unlink()
+        dest.write_bytes(data)
+        os.chmod(dest, 0o644)
+        os.lchown(dest, pw.pw_uid, pw.pw_gid)
+    except OSError as exc:
+        log(f"no se pudo instalar la foto de perfil: {exc}")
+
+
 def remove_linux_account(local_user: str) -> None:
     home = home_of(local_user)
     if user_exists(local_user):
@@ -1037,7 +1065,7 @@ def download_archive_from_peer(peer: str, profile_id: str, dest: Path) -> str:
 
 # ── Preparar sesión ──────────────────────────────────────────────────────────
 
-def prepare_session(profile_id: str, username: str = "", display_name: str = "") -> dict[str, Any]:
+def prepare_session(profile_id: str, username: str = "", display_name: str = "", avatar_path: str = "") -> dict[str, Any]:
     if not profile_id:
         return {"ok": False, "error": "profile_id_vacio"}
     with LOCK:
@@ -1058,6 +1086,7 @@ def prepare_session(profile_id: str, username: str = "", display_name: str = "")
             })
             write_meta(meta)
             ensure_home_ownership(local_user)
+            install_avatar(local_user, avatar_path)
             return {"ok": True, "local_user": local_user, "home": str(home), "source": "local"}
 
         if meta or profile_file(profile_id).exists():
@@ -1182,6 +1211,7 @@ def prepare_session(profile_id: str, username: str = "", display_name: str = "")
             if tmpdir is not None:
                 shutil.rmtree(tmpdir, ignore_errors=True)
 
+        install_avatar(local_user, avatar_path)
         meta = {
             "profile_id": profile_id,
             "local_user": local_user,
@@ -1602,7 +1632,12 @@ class ControlHandler(socketserver.StreamRequestHandler):
             with PREPARE_LOCK:
                 PREPARE_ACTIVE += 1
             try:
-                res = prepare_session(str(req.get("profile_id", "")), str(req.get("username", "")), str(req.get("name", "")))
+                res = prepare_session(
+                    str(req.get("profile_id", "")),
+                    str(req.get("username", "")),
+                    str(req.get("name", "")),
+                    str(req.get("avatar_path", "")),
+                )
             finally:
                 with PREPARE_LOCK:
                     PREPARE_ACTIVE -= 1
@@ -1729,7 +1764,8 @@ def serve() -> None:
             cleanup_guest_session()
         except Exception as exc:  # noqa: BLE001
             log(f"no se pudo limpiar invitado: {exc}")
-        seal_inactive()
+        if os.environ.get("ASO_NO_STARTUP_SEAL", "") != "1":
+            seal_inactive()
 
     threading.Thread(target=_startup_cleanup, daemon=True).start()
     httpd = ThreadingHTTPServer(("0.0.0.0", PORT), PeerHandler)

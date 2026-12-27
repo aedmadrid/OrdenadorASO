@@ -8,8 +8,10 @@
 #include <core/SkColor.h>
 #include <core/SkData.h>
 #include <core/SkFont.h>
+#include <core/SkImage.h>
 #include <core/SkFontMgr.h>
 #include <core/SkPaint.h>
+#include <core/SkSamplingOptions.h>
 #include <core/SkSpan.h>
 #include <ports/SkFontMgr_data.h>
 #include <core/SkRRect.h>
@@ -86,6 +88,8 @@ struct StatusState {
     std::vector<std::string> qr;
     std::string error;
     std::string approved_name;
+    std::string approved_avatar;
+    std::string stage;
     NetState net;
 };
 
@@ -179,6 +183,10 @@ static UI g_ui;
 static std::atomic<bool> g_quit{false};
 static std::atomic<bool> g_dirty{true};
 static std::chrono::steady_clock::time_point g_clock{};
+static sk_sp<SkImage> g_avatar_img;
+static std::string g_avatar_path_loaded;
+static std::chrono::steady_clock::time_point g_flip_start{};
+static bool g_flip_active = false;
 
 static sk_sp<SkTypeface> g_face_main;
 static sk_sp<SkTypeface> g_face_title;
@@ -734,8 +742,11 @@ static void activate_panel_row(int idx) {
 
 static void apply_state(const json &res) {
     auto &u = g_ui;
-    u.st.phase = res.value("phase", std::string("starting"));
+    const std::string old_phase = u.st.phase;
+    const std::string new_phase = res.value("phase", std::string("starting"));
+    u.st.phase = new_phase;
     u.st.error = res.value("error", std::string());
+    u.st.stage = res.value("stage", std::string());
     u.st.qr.clear();
     if (res.contains("qr_matrix") && res["qr_matrix"].is_array()) {
         for (const auto &r : res["qr_matrix"]) {
@@ -743,8 +754,29 @@ static void apply_state(const json &res) {
         }
     }
     u.st.approved_name.clear();
+    u.st.approved_avatar.clear();
     if (res.contains("approved_user") && res["approved_user"].is_object()) {
         u.st.approved_name = res["approved_user"].value("name", std::string());
+        u.st.approved_avatar = res["approved_user"].value("avatar", std::string());
+    }
+    if (u.st.approved_avatar != g_avatar_path_loaded) {
+        g_avatar_path_loaded = u.st.approved_avatar;
+        g_avatar_img.reset();
+        if (!g_avatar_path_loaded.empty()) {
+            sk_sp<SkData> data = SkData::MakeFromFileName(g_avatar_path_loaded.c_str());
+            if (data) g_avatar_img = SkImages::DeferredFromEncodedData(data);
+        }
+    }
+    if (new_phase == "starting" || new_phase == "waiting") {
+        g_avatar_path_loaded.clear();
+        // Conservar la imagen solo mientras dura la sesión que se inicia.
+        if (new_phase == "starting") g_avatar_img.reset();
+    }
+    if (new_phase == "starting_session" && old_phase != "starting_session") {
+        g_flip_start = std::chrono::steady_clock::now();
+        g_flip_active = true;
+    } else if (new_phase != "starting_session") {
+        g_flip_active = false;
     }
     if (res.contains("net") && res["net"].is_object()) {
         const auto &n = res["net"];
@@ -770,7 +802,6 @@ static void apply_state(const json &res) {
         }
     }
 }
-
 static void open_shutdown_confirm(bool reboot = false) {
     auto &u = g_ui;
     u.mode = Mode::SHUTDOWN_CONFIRM;
@@ -809,7 +840,13 @@ static void start_guest_session() {
     u.power_buf.clear();
     u.st.phase = "starting_session";
     u.st.approved_name = "Invitado";
+    u.st.approved_avatar.clear();
+    u.st.stage = "Preparando la sesión de invitado…";
     u.st.error.clear();
+    g_avatar_path_loaded.clear();
+    g_avatar_img.reset();
+    g_flip_start = std::chrono::steady_clock::now();
+    g_flip_active = true;
     mark_dirty();
     async_cmd(json{{"cmd", "guest_start"}}, 35, [](const json &res) {
         auto &st = g_ui;
@@ -829,8 +866,13 @@ static void do_action(const std::string &action) {
     if (action == "session_back") {
         u.st.phase = "starting";
         u.st.error.clear();
+        u.st.stage.clear();
         u.st.approved_name.clear();
+        u.st.approved_avatar.clear();
         u.st.qr.clear();
+        g_avatar_path_loaded.clear();
+        g_avatar_img.reset();
+        g_flip_active = false;
         u.guest_starting = false;
         u.mode = Mode::MAIN;
         mark_dirty();
@@ -1114,23 +1156,130 @@ static void draw_statusbar(SkCanvas *c, float W) {
     add_hit(btn_x - 6.0f, 4.0f, btn_w + 12.0f, 30.0f, "wifi_toggle");
 }
 
+static void draw_spinner(SkCanvas *c, float cx, float cy, float radius, float sw,
+                         float angle, SkColor fg, SkColor bg) {
+    SkPaint p;
+    p.setAntiAlias(true);
+    p.setStyle(SkPaint::kStroke_Style);
+    p.setStrokeWidth(sw);
+    p.setStrokeCap(SkPaint::kRound_Cap);
+    p.setColor(bg);
+    c->drawCircle(cx, cy, radius, p);
+    p.setColor(fg);
+    c->drawArc(SkRect::MakeXYWH(cx - radius, cy - radius, radius * 2.0f, radius * 2.0f),
+               angle, 100.0f, false, p);
+}
+
+static void draw_qr_card_content(SkCanvas *c, float card_x, float card_y, float card_size,
+                                 const StatusState &st) {
+    draw_shadow_card(c, card_x, card_y, card_size, card_size, 18.0f, SkColorSetRGB(0xff, 0xff, 0xff));
+    stroke_round(c, card_x, card_y, card_size, card_size, 18.0f, COL_GRIS2, 1.0f);
+    if (!st.qr.empty()) {
+        const float cx = card_x + card_size / 2.0f;
+        const int n = static_cast<int>(st.qr.size());
+        const float qr_size = 288.0f;
+        const float qx = card_x + (card_size - qr_size) / 2.0f;
+        const float qy = card_y + (card_size - qr_size) / 2.0f;
+        float mod = qr_size / static_cast<float>(std::max(1, n));
+        SkPaint qp;
+        qp.setAntiAlias(false);
+        qp.setColor(COL_NEGRO);
+        for (int r = 0; r < n; ++r) {
+            const std::string &row = st.qr[static_cast<size_t>(r)];
+            int m = static_cast<int>(row.size());
+            if (m != n) mod = qr_size / static_cast<float>(std::max(1, m));
+            for (int col = 0; col < m; ++col) {
+                if (row[static_cast<size_t>(col)] == '1') {
+                    c->drawRect(SkRect::MakeXYWH(qx + col * mod, qy + r * mod, mod + 0.35f, mod + 0.35f), qp);
+                }
+            }
+        }
+        (void)cx;
+    } else {
+        draw_text(c, "Preparando código QR…", card_x + card_size / 2.0f, card_y + card_size / 2.0f,
+                  TextStyle{16.0f, COL_GRIS4, false, 1});
+    }
+}
+
+static void draw_avatar_card(SkCanvas *c, float card_x, float card_y, float card_size,
+                             const StatusState &st) {
+    // La foto ocupa toda la tarjeta con las mismas esquinas redondeadas que el QR.
+    draw_shadow_card(c, card_x, card_y, card_size, card_size, 18.0f, SkColorSetRGB(0xf2, 0xf2, 0xf2));
+    if (g_avatar_img) {
+        c->save();
+        SkRRect rr = SkRRect::MakeRectXY(SkRect::MakeXYWH(card_x, card_y, card_size, card_size), 18.0f, 18.0f);
+        c->clipRRect(rr, true);
+        SkPaint p;
+        p.setAntiAlias(true);
+        c->drawImageRect(g_avatar_img, SkRect::MakeXYWH(card_x, card_y, card_size, card_size),
+                         SkSamplingOptions(SkFilterMode::kLinear), &p);
+        c->restore();
+    } else {
+        fill_round(c, card_x, card_y, card_size, card_size, 18.0f, SkColorSetRGB(0x2f, 0x7d, 0x4e));
+        std::string initial = "ASO";
+        if (!st.approved_name.empty()) {
+            unsigned char ch = static_cast<unsigned char>(st.approved_name[0]);
+            if (ch < 0x80) initial = st.approved_name.substr(0, 1);
+        }
+        draw_text(c, initial, card_x + card_size / 2.0f, card_y + card_size / 2.0f + 38.0f,
+                  TextStyle{110.0f, COL_BLANCO, true, 1});
+    }
+    stroke_round(c, card_x, card_y, card_size, card_size, 18.0f, COL_GRIS2, 1.0f);
+}
+
 static void draw_main(SkCanvas *c, float W, float H) {
     auto &u = g_ui;
     const float cx = W / 2.0f;
 
+    const bool starting = (u.st.phase == "starting_session");
     draw_text(c, "Ordenador de uso libre", cx, 152.0f,
               TextStyle{56.0f, COL_NEGRO, true, 1, W - 80.0f});
-    draw_text(c, "Escanea este QR desde la ASO.app para iniciar sesión en este ordenador.", cx,
-              196.0f, TextStyle{18.0f, COL_GRIS5, false, 1, W - 80.0f});
+    const std::string subtitle = starting
+        ? (u.st.approved_name.empty() ? "Preparando tu cuenta en este ordenador."
+                                      : "Sesión de " + u.st.approved_name)
+        : "Escanea este QR desde la ASO.app para iniciar sesión en este ordenador.";
+    draw_text(c, subtitle, cx, 196.0f,
+              TextStyle{18.0f, COL_GRIS5, false, 1, W - 80.0f});
 
-    if (u.st.phase == "starting_session") {
-        fill_round(c, cx - 200.0f, 320.0f, 400.0f, 2.0f, 1.0f, COL_VERDE);
-        draw_text(c, "Iniciando sesión", cx, 386.0f,
-                  TextStyle{30.0f, COL_NEGRO, true, 1, W - 100.0f, true});
-        std::string who = u.st.approved_name.empty() ? "" : u.st.approved_name;
-        std::string msg = who.empty() ? "Preparando tu cuenta…" : "Entrando como " + who + "…";
-        draw_text(c, msg, cx, 424.0f,
-                  TextStyle{16.0f, COL_GRIS4, false, 1, W - 120.0f});
+    const float card_size = 320.0f;
+    const float card_x = cx - card_size / 2.0f;
+    const float card_y = 228.0f;
+
+    if (starting) {
+        float t = 1.0f;
+        if (g_flip_active) {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - g_flip_start)
+                               .count();
+            t = std::min(1.0f, std::max(0.0f, static_cast<float>(ms) / 700.0f));
+        }
+        const float angle = t * 3.14159265358979323846f;
+        const float sx = std::max(0.02f, std::fabs(std::cos(angle)));
+        const bool back = (t >= 0.5f);
+        c->save();
+        c->translate(cx, card_y + card_size / 2.0f);
+        c->scale(sx, 1.0f);
+        c->translate(-cx, -(card_y + card_size / 2.0f));
+        if (!back) draw_qr_card_content(c, card_x, card_y, card_size, u.st);
+        else draw_avatar_card(c, card_x, card_y, card_size, u.st);
+        c->restore();
+
+        const float secs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count() / 1000.0f;
+        const float spin = std::fmod(secs * 300.0f, 360.0f);
+        const std::string title = "Iniciando sesión";
+        const float title_size = 28.0f;
+        const float title_w = measure_text(title, title_size, false);
+        const float sp_r = 11.0f;
+        const float gap = 14.0f;
+        const float group_w = sp_r * 2.0f + gap + title_w;
+        const float gx = cx - group_w / 2.0f;
+        draw_spinner(c, gx + sp_r, 581.0f, sp_r, 2.8f, spin, COL_VERDE, COL_GRIS2);
+        draw_text(c, title, gx + sp_r * 2.0f + gap, 591.0f,
+                  TextStyle{title_size, COL_NEGRO, false, 0, 0.0f, true});
+        const std::string stage = u.st.stage.empty() ? "Preparando tu cuenta…" : u.st.stage;
+        draw_text(c, stage, cx, 629.0f, TextStyle{15.5f, COL_GRIS4, false, 1, W - 100.0f});
         return;
     }
     if (u.st.phase == "starting_session_error") {
@@ -1154,35 +1303,7 @@ static void draw_main(SkCanvas *c, float W, float H) {
     }
 
     // Tarjeta QR.
-    const float card_size = 320.0f;
-    const float card_x = cx - card_size / 2.0f;
-    const float card_y = 228.0f;
-    draw_shadow_card(c, card_x, card_y, card_size, card_size, 18.0f, SkColorSetRGB(0xff, 0xff, 0xff));
-    stroke_round(c, card_x, card_y, card_size, card_size, 18.0f, COL_GRIS2, 1.0f);
-
-    if (!u.st.qr.empty()) {
-        const int n = static_cast<int>(u.st.qr.size());
-        const float qr_size = 288.0f;
-        const float qx = card_x + (card_size - qr_size) / 2.0f;
-        const float qy = card_y + (card_size - qr_size) / 2.0f;
-        float mod = qr_size / static_cast<float>(std::max(1, n));
-        SkPaint qp;
-        qp.setAntiAlias(false);
-        qp.setColor(COL_NEGRO);
-        for (int r = 0; r < n; ++r) {
-            const std::string &row = u.st.qr[static_cast<size_t>(r)];
-            int m = static_cast<int>(row.size());
-            if (m != n) mod = qr_size / static_cast<float>(std::max(1, m));
-            for (int col = 0; col < m; ++col) {
-                if (row[static_cast<size_t>(col)] == '1') {
-                    c->drawRect(SkRect::MakeXYWH(qx + col * mod, qy + r * mod, mod + 0.35f, mod + 0.35f), qp);
-                }
-            }
-        }
-    } else {
-        draw_text(c, "Preparando código QR…", cx, card_y + card_size / 2.0f,
-                  TextStyle{16.0f, COL_GRIS4, false, 1});
-    }
+    draw_qr_card_content(c, card_x, card_y, card_size, u.st);
 
     std::string status;
     if (u.st.phase == "waiting") status = "Esperando confirmación en ASO.app…";
@@ -1707,6 +1828,10 @@ int main() {
             }
         }
 
+        if (g_ui.st.phase == "starting_session") {
+            g_dirty.store(true);
+            SDL_Delay(16);
+        }
         if (!g_dirty.exchange(false)) {
             SDL_Delay(8);
             continue;

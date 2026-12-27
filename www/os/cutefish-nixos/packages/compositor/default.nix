@@ -77,6 +77,24 @@ stdenv.mkDerivation (finalAttrs: {
     # exists on Debian-derived systems.
     substituteInPlace src/cursor/theme.cpp \
       --replace-fail '        paths.push_back("/usr/share/pixmaps");' ""
+    # Avatar del menú superior: foto de VerificASO (~/.face) con esquinas
+    # redondeadas como en ASO.app (8 px sobre 30 px); si no hay foto, el logo.
+    substituteInPlace src/shell/menubar/app_menus_view.cpp \
+      --replace-fail '#include "ui/window.h"' '#include "ui/window.h"
+#include <cstdlib>
+#include <unistd.h>' \
+      --replace-fail 'm_avatar->setCornerRadius(0);' 'm_avatar->setCornerRadius((BarContext::kIconSize * 8) / 30);' \
+      --replace-fail 'm_userIcon = "/run/current-system/sw/share/cutefish/aso-logo.png";' 'm_userIcon = file;
+    {
+        const char *asoHome = std::getenv("HOME");
+        if (asoHome && *asoHome) {
+            const std::string asoFace = std::string(asoHome) + "/.face";
+            if (::access(asoFace.c_str(), R_OK) == 0)
+                m_userIcon = asoFace;
+        }
+        if (m_userIcon.empty() || ::access(m_userIcon.c_str(), R_OK) != 0)
+            m_userIcon = "/run/current-system/sw/share/cutefish/aso-logo.png";
+    }'
   '';
 
   nativeBuildInputs = [

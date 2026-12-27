@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -33,6 +34,7 @@ ROOT_TTY_CMD = os.environ.get("ASO_ROOT_TTY_CMD", "/run/current-system/sw/bin/as
 UI_SOCKET = os.environ.get("ASO_GREETER_SOCKET") or os.path.join(
     tempfile.gettempdir(), f"aso-greeter-{os.getuid()}.sock"
 )
+AVATAR_FILE = os.path.join(tempfile.gettempdir(), f"aso-greeter-avatar-{os.getuid()}.png")
 HOSTNAME = os.environ.get("ASO_GREETER_HOSTNAME") or socket.gethostname()
 
 LOCK = threading.RLock()
@@ -42,6 +44,7 @@ STATE: dict[str, Any] = {
     "qr_matrix": [],
     "error": "",
     "approved_user": None,
+    "stage": "",
     "net": {
         "wifi": {"available": False, "connected": False, "ssid": "", "ethernet": False},
         "bluetooth": {"available": False, "powered": False},
@@ -53,6 +56,51 @@ ROOT_TOKEN_TTL = 180.0
 
 def log(msg: str) -> None:
     print(f"[aso-greeter] {msg}", flush=True)
+
+
+STAGE_LINES = [
+    "Moviendo usuario…",
+    "Desencriptando tus datos…",
+    "Obteniendo identidad…",
+    "Preparando el escritorio…",
+    "Recuperando tus archivos…",
+    "Cargando tus aplicaciones…",
+]
+
+
+def set_stage(text: str) -> None:
+    with LOCK:
+        STATE["stage"] = text
+
+
+def stage_cycler(stop: threading.Event) -> None:
+    idx = 0
+    while not stop.wait(4.0):
+        idx = (idx + 1) % len(STAGE_LINES)
+        set_stage(STAGE_LINES[idx])
+
+
+def fetch_avatar(profile_id: str) -> str:
+    """Descarga la foto de perfil pública de VerificASO para el greeter."""
+    if not profile_id:
+        return ""
+    url = f"{VERIFICASO_URL}/api/avatar/{urllib.parse.quote(profile_id)}?format=png"
+    req = urllib.request.Request(url, headers={"User-Agent": "ASOLinux-Greeter/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = resp.read(3 * 1024 * 1024)
+        if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            log(f"avatar con formato inválido ({len(data)} bytes)")
+            return ""
+        tmp = AVATAR_FILE + ".tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, AVATAR_FILE)
+        return AVATAR_FILE
+    except Exception as exc:  # noqa: BLE001
+        log(f"no se pudo descargar la foto de perfil: {exc}")
+        return ""
 
 
 def control_request(req: dict[str, Any], timeout: float = 30.0) -> dict[str, Any]:
@@ -194,16 +242,28 @@ def launch_root_session(mode: str) -> None:
     greetd_start("root", cmd, env)
 
 
-def activate_user(user: dict[str, Any]) -> None:
+def activate_user(user: dict[str, Any], avatar: str = "") -> None:
     profile_id = str(user.get("id") or "")
     username = str(user.get("username") or "")
     full_name = " ".join(x for x in (user.get("nombre"), user.get("apellido")) if x).strip() or username
     started = time.monotonic()
     log(f"preparando cuenta {profile_id} ({username})…")
-    res = control_request(
-        {"action": "prepare", "profile_id": profile_id, "username": username, "name": full_name},
-        timeout=600,
-    )
+    set_stage("Moviendo usuario…")
+    stop_cycle = threading.Event()
+    threading.Thread(target=stage_cycler, args=(stop_cycle,), daemon=True).start()
+    try:
+        res = control_request(
+            {
+                "action": "prepare",
+                "profile_id": profile_id,
+                "username": username,
+                "name": full_name,
+                "avatar_path": avatar,
+            },
+            timeout=600,
+        )
+    finally:
+        stop_cycle.set()
     log(f"cuenta preparada en {time.monotonic() - started:.1f}s: {res.get('source', '')}")
     if not res.get("ok"):
         if res.get("error") == "active_elsewhere":
@@ -211,14 +271,16 @@ def activate_user(user: dict[str, Any]) -> None:
         raise RuntimeError(f"No se pudo preparar la cuenta: {res.get('error', 'error')}")
     local_user = str(res["local_user"])
     with LOCK:
-        STATE["approved_user"] = {"name": full_name or username, "local_user": local_user}
+        STATE["approved_user"] = {"name": full_name or username, "local_user": local_user, "avatar": avatar}
         STATE["phase"] = "starting_session"
+        STATE["stage"] = "Preparando el escritorio…"
         STATE["error"] = ""
     try:
         launch_desktop(local_user)
     except Exception as exc:
         with LOCK:
             STATE["phase"] = "starting_session_error"
+            STATE["stage"] = ""
             STATE["error"] = f"No se pudo iniciar Cutefish: {exc}"
         log(str(exc))
         return
@@ -228,18 +290,22 @@ def activate_user(user: dict[str, Any]) -> None:
 
 def activate_guest() -> None:
     with LOCK:
-        STATE["approved_user"] = {"name": "Invitado"}
+        STATE["approved_user"] = {"name": "Invitado", "avatar": ""}
         STATE["phase"] = "starting_session"
+        STATE["stage"] = "Preparando la sesión de invitado…"
         STATE["error"] = ""
     res = control_request({"action": "guest_prepare"}, timeout=60)
     if not res.get("ok"):
         raise RuntimeError(f"No se pudo preparar la sesión de invitado: {res.get('error', 'error')}")
     local_user = str(res.get("local_user") or "invitado")
+    with LOCK:
+        STATE["stage"] = "Preparando el escritorio…"
     try:
         launch_desktop(local_user)
     except Exception as exc:
         with LOCK:
             STATE["phase"] = "starting_session_error"
+            STATE["stage"] = ""
             STATE["error"] = f"No se pudo iniciar Cutefish: {exc}"
         log(f"guest session error: {exc}")
         raise RuntimeError(f"No se pudo iniciar Cutefish: {exc}") from exc
@@ -297,18 +363,25 @@ def qr_worker() -> None:
             if status == "approved" and data.get("user"):
                 user = data["user"]
                 full_name = " ".join(x for x in (user.get("nombre"), user.get("apellido")) if x).strip()
+                avatar = fetch_avatar(str(user.get("id") or ""))
                 with LOCK:
+                    # Mantener la tarjeta visible mientras se obtiene la foto.
                     STATE["phase"] = "starting_session"
-                    STATE["approved_user"] = {"name": full_name or str(user.get("username", ""))}
+                    STATE["approved_user"] = {
+                        "name": full_name or str(user.get("username", "")),
+                        "avatar": avatar,
+                    }
+                    STATE["stage"] = "Moviendo usuario…"
                     STATE["error"] = ""
                 try:
-                    activate_user(user)
+                    activate_user(user, avatar)
                 except Exception as exc:
                     msg = str(exc)
                     if isinstance(exc, (TimeoutError, socket.timeout)) or msg == "timed out":
                         msg = "La preparación de la cuenta tardó demasiado. Vuelve atrás e inténtalo de nuevo."
                     with LOCK:
                         STATE["phase"] = "starting_session_error"
+                        STATE["stage"] = ""
                         STATE["error"] = msg
                     log(f"error preparando sesión: {exc}")
                 continue
@@ -353,6 +426,7 @@ def public_state() -> dict[str, Any]:
             "qr_matrix": STATE["qr_matrix"],
             "error": STATE["error"],
             "approved_user": STATE["approved_user"],
+            "stage": STATE["stage"],
             "net": STATE["net"],
         }
 
@@ -395,9 +469,14 @@ def handle_ui_request(req: dict[str, Any]) -> dict[str, Any]:
         with LOCK:
             STATE["phase"] = "starting"
             STATE["error"] = ""
+            STATE["stage"] = ""
             STATE["approved_user"] = None
             STATE["session"] = None
             STATE["qr_matrix"] = []
+        try:
+            os.unlink(AVATAR_FILE)
+        except OSError:
+            pass
         log("sesión cancelada por el usuario; generando QR nuevo")
         return {"ok": True}
 
