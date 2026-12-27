@@ -1,12 +1,12 @@
 [Desktop Entry]
 Version=1.0
-Name=Google Chrome
-GenericName=Web Browser
+Name=Helium
+GenericName=Navegador web
 Comment=Accede a Internet
-Exec=google-chrome-aso %U
+Exec=helium %U
 StartupNotify=true
 Terminal=false
-Icon=google-chrome
+Icon=helium
 Type=Application
 Categories=Network;WebBrowser;
 MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
@@ -14,8 +14,8 @@ Actions=new-window;new-private-window;
 
 [Desktop Action new-window]
 Name=Ventana nueva
-Exec=google-chrome-aso
+Exec=helium
 
 [Desktop Action new-private-window]
 Name=Ventana de incógnito
-Exec=google-chrome-aso --incognito
+Exec=helium --incognito

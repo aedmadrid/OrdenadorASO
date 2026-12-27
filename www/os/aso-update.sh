@@ -19,7 +19,7 @@ fi
 
 DEST="${ASO_NIXOS_DIR:-/etc/nixos}"
 REPO_TARBALL="${ASO_UPDATE_TARBALL:-https://github.com/aedmadrid/OrdenadorASO/archive/refs/heads/main.tar.gz}"
-FILES=(flake.nix configuration.nix aso-login.nix aso-apps.nix aso-refind.nix refind.nix aso-installer.nix aso-tools.nix aso-instalador.sh aso-update.sh aso-roaming.py aso-greeter.py aso-session-end.py)
+FILES=(flake.nix configuration.nix aso-login.nix aso-apps.nix aso-refind.nix refind.nix aso-installer.nix aso-tools.nix aso-instalador.sh aso-update.sh aso-roaming.py aso-greeter.py aso-session-end.py helium.nix)
 TREES=(cutefish-nixos assets)
 BACKUP_ROOT="$DEST/backups"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
@@ -64,7 +64,7 @@ if [ -z "$OS_SRC" ] || [ ! -f "$OS_SRC/flake.nix" ] || [ ! -d "$OS_SRC/cutefish-
 fi
 
 # Validar antes de tocar /etc/nixos.
-for f in flake.nix configuration.nix aso-login.nix aso-apps.nix aso-refind.nix refind.nix aso-installer.nix aso-tools.nix aso-instalador.sh; do
+for f in flake.nix configuration.nix aso-login.nix aso-apps.nix aso-refind.nix refind.nix aso-installer.nix aso-tools.nix aso-instalador.sh helium.nix; do
   if [ ! -s "$OS_SRC/$f" ]; then
     log "ERROR: falta $f; no se cambia nada"
     exit 1

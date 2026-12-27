@@ -6,7 +6,7 @@
      static const std::vector<std::string> list = {
 -            "cutefish-filemanager", "cutefish-terminal",     "chromium",            "cutefish-settings",
 -            "cutefish-calculator",  "cutefish-debinstaller", "cutefish-screenshot", "cutefish-videoplayer",
-+            "cutefish-filemanager", "google-chrome", "notion-electron", "affinity-studio",
++            "cutefish-filemanager", "helium", "notion-electron", "affinity-studio",
 +            "cutefish-settings",
      };
      return list;

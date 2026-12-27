@@ -1144,7 +1144,7 @@ static void scan_apps() {
 
 static std::set<std::string> load_pinned() {
     std::set<std::string> out = {
-        "cutefish-filemanager", "google-chrome", "notion-electron", "affinity-studio", "cutefish-settings",
+        "cutefish-filemanager", "helium", "notion-electron", "affinity-studio", "cutefish-settings",
     };
     std::ifstream in(g_home / ".config/cutefish/shell.conf");
     if (!in) return out;
@@ -1307,7 +1307,7 @@ static void launch_web(const WebEnt &w, const std::string &) {
     std::string prof = (g_home / ".config/aso-webapps" / w.id).string();
     std::error_code ec;
     fs::create_directories(prof, ec);
-    std::string cmd = "google-chrome-aso --app=" + shell_quote(url) + " --user-data-dir=" + shell_quote(prof);
+    std::string cmd = "helium --app=" + shell_quote(url) + " --user-data-dir=" + shell_quote(prof);
     if (!w.user_agent.empty()) cmd += " --user-agent=" + shell_quote(w.user_agent);
     run_background(cmd);
 }
@@ -1328,7 +1328,7 @@ static std::string ensure_web_desktop(const WebEnt &w) {
     std::error_code ec;
     fs::create_directories(g_home / ".local/share/applications", ec);
     std::string icon = catalog_icon_or_resolve(w.icon);
-    if (icon.empty()) icon = "google-chrome";
+    if (icon.empty()) icon = "helium";
     std::ofstream out(g_home / ".local/share/applications" / (desktop_id + ".desktop"));
     if (!out) return "";
     out << "[Desktop Entry]\n"
@@ -2221,14 +2221,14 @@ static void execute_result(const Result &r) {
         case RES_SUGGEST: {
             std::string q = r.data.empty() ? trim_str(g_ui.query) : r.data;
             std::string url = "https://duckduckgo.com/?q=" + url_encode(q);
-            run_background("google-chrome-aso " + shell_quote(url));
+            run_background("helium " + shell_quote(url));
             launcher_hide();
             break;
         }
         case RES_AI: {
             std::string q = r.data.empty() ? trim_str(g_ui.query) : r.data;
             std::string url = "https://duck.ai/chat?ia=chat&home=1&prompt=1&q=" + url_encode(q);
-            run_background("google-chrome-aso " + shell_quote(url));
+            run_background("helium " + shell_quote(url));
             launcher_hide();
             break;
         }

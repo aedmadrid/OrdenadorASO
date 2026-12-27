@@ -8,6 +8,7 @@
 let
   aso = pkgs.callPackage ./aso-login.nix { };
   apps = pkgs.callPackage ./aso-apps.nix { };
+  helium = pkgs.callPackage ./helium.nix { };
 
   # Tema Plymouth de ASOLinux: logo Nokiko + barra de progreso estilo Apple.
   plymouthTheme = pkgs.runCommand "aso-plymouth-theme" { } ''
@@ -340,8 +341,7 @@ in
     smartmontools
     parted
     dosfstools
-    google-chrome
-    apps.google-chrome-aso
+    helium
     notion-electron
     apps.notion-electron-aso
     apps.affinity-studio
@@ -362,8 +362,11 @@ in
   ];
 
   # Carpetas XDG siempre en español para cada usuario nuevo.
-  # Política global de Chrome: Memory Saver / ahorro de RAM.
+  # Política global de Helium (Chromium): Memory Saver / ahorro de RAM.
   environment.etc."opt/chrome/policies/managed/aso.json".text = ''
+    { "HighEfficiencyModeEnabled": true }
+  '';
+  environment.etc."chromium/policies/managed/aso.json".text = ''
     { "HighEfficiencyModeEnabled": true }
   '';
 

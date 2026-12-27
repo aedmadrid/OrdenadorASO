@@ -111,6 +111,17 @@ let
     fi
     # Entradas .desktop de apps web antes de que arranque el dock/launchpad.
     buscar-e-instalar --ensure-web-apps || true
+    # Abrir Helium automáticamente en cuanto el escritorio esté disponible.
+    (
+      _wd="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+      _i=0
+      while [ "$_i" -lt 150 ] && [ ! -S "$_wd/cutefish-0" ]; do
+        sleep 0.1
+        _i=$((_i + 1))
+      done
+      sleep 2
+      WAYLAND_DISPLAY="''${WAYLAND_DISPLAY:-cutefish-0}" ${pkgs.bash}/bin/bash -c 'exec helium' >/dev/null 2>&1 &
+    ) &
     ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session
     status=$?
     ${pkgs.python3}/bin/python3 ${./aso-session-end.py} || true

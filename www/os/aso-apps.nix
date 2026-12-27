@@ -8,19 +8,8 @@ let
     install -Dm444 ${./assets/notion.png} $out/share/icons/hicolor/256x256/apps/notion-electron.png
     install -Dm444 ${./assets/notion.png} $out/share/icons/hicolor/512x512/apps/notion-electron.png
     install -Dm644 ${./assets/notion-electron.desktop} $out/share/applications/notion-electron.desktop
-    # Chrome lanzado sin XWayland, con un proceso por sitio y VA-API.
-    install -Dm644 ${./assets/google-chrome.desktop} $out/share/applications/google-chrome.desktop
-  '';
-
-  google-chrome-aso = pkgs.writeScriptBin "google-chrome-aso" ''
-    #!${pkgs.runtimeShell}
-    exec ${pkgs.google-chrome}/bin/google-chrome-stable \
-      --ozone-platform=wayland \
-      --no-first-run \
-      --no-default-browser-check \
-      --process-per-site \
-      --enable-features=VaapiVideoDecoder,VaapiVideoDecodeLinuxGL \
-      "$@"
+    # Navegador Helium con nombre/icono propios.
+    install -Dm644 ${./assets/helium.desktop} $out/share/applications/helium.desktop
   '';
 
   # Notion (Electron) carga el módulo nativo sharp, que enlaza con
@@ -243,6 +232,6 @@ except Exception:
 
 in
 {
-  inherit aso-branding aso-hidden-apps affinity-studio artcraft-launcher artcraft-updater google-chrome-aso notion-electron-aso
+  inherit aso-branding aso-hidden-apps affinity-studio artcraft-launcher artcraft-updater notion-electron-aso
     buscar-e-instalar aso-buscar-data aso-hotkey;
 }
