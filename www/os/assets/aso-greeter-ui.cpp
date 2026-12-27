@@ -90,6 +90,7 @@ struct StatusState {
     std::string approved_name;
     std::string approved_avatar;
     std::string stage;
+    std::string error_code;
     NetState net;
 };
 
@@ -747,6 +748,7 @@ static void apply_state(const json &res) {
     u.st.phase = new_phase;
     u.st.error = res.value("error", std::string());
     u.st.stage = res.value("stage", std::string());
+    u.st.error_code = res.value("error_code", std::string());
     u.st.qr.clear();
     if (res.contains("qr_matrix") && res["qr_matrix"].is_array()) {
         for (const auto &r : res["qr_matrix"]) {
@@ -863,9 +865,32 @@ static void start_guest_session() {
 
 static void do_action(const std::string &action) {
     auto &u = g_ui;
+    if (action == "session_ok_new") {
+        if (u.st.phase != "starting_session_error" || u.st.error_code != "data_unavailable") return;
+        u.st.phase = "starting_session";
+        u.st.error.clear();
+        u.st.error_code.clear();
+        u.st.stage = "Moviendo usuario…";
+        g_flip_start = std::chrono::steady_clock::now();
+        g_flip_active = true;
+        mark_dirty();
+        async_cmd(json{{"cmd", "session_new_account"}}, 8, [](const json &res) {
+            auto &st = g_ui;
+            if (!res.is_object() || !res.value("ok", false)) {
+                st.st.phase = "starting_session_error";
+                st.st.error = res.is_object()
+                                  ? res.value("error", std::string("No se pudo crear la cuenta nueva"))
+                                  : std::string("No se pudo crear la cuenta nueva");
+                st.st.error_code.clear();
+                mark_dirty();
+            }
+        });
+        return;
+    }
     if (action == "session_back") {
         u.st.phase = "starting";
         u.st.error.clear();
+        u.st.error_code.clear();
         u.st.stage.clear();
         u.st.approved_name.clear();
         u.st.approved_avatar.clear();
@@ -947,7 +972,10 @@ static void handle_key(SDL_Keycode sym, bool ctrl, bool alt, bool meta) {
 
     if (u.mode == Mode::MAIN) {
         if (u.st.phase == "starting_session_error") {
-            if (sym == SDLK_ESCAPE || enter || sym == SDLK_BACKSPACE) {
+            if (u.st.error_code == "data_unavailable") {
+                if (enter) do_action("session_ok_new");
+                else if (sym == SDLK_ESCAPE || sym == SDLK_BACKSPACE) do_action("session_back");
+            } else if (sym == SDLK_ESCAPE || enter || sym == SDLK_BACKSPACE) {
                 do_action("session_back");
             }
             return;
@@ -1283,22 +1311,49 @@ static void draw_main(SkCanvas *c, float W, float H) {
         return;
     }
     if (u.st.phase == "starting_session_error") {
-        fill_round(c, cx - 200.0f, 300.0f, 400.0f, 2.0f, 1.0f, COL_ROJO);
-        draw_text(c, "No se pudo iniciar la sesión", cx, 366.0f,
-                  TextStyle{24.0f, COL_NEGRO, false, 1, W - 120.0f, true});
-        draw_text(c, u.st.error.empty() ? "Inténtalo de nuevo." : u.st.error, cx, 402.0f,
-                  TextStyle{16.0f, COL_ROJO, false, 1, W - 120.0f});
-        // Botón para volver atrás y reintentar con el QR.
-        const float bw = 170.0f, bh = 44.0f;
-        const float bx = cx - bw / 2.0f, by = 456.0f;
-        const bool hover = (u.hover_action == "session_back");
-        fill_round(c, bx, by, bw, bh, 9.0f,
-                   hover ? SkColorSetRGB(0x2b, 0xc9, 0x42) : COL_VERDE);
-        draw_text(c, "Volver", cx, by + 28.0f,
-                  TextStyle{17.0f, COL_NEGRO, false, 1, 0.0f, true});
-        add_hit(bx, by, bw, bh, "session_back");
-        draw_text(c, "Esc o Enter para volver al inicio de sesión", cx, by + 68.0f,
-                  TextStyle{13.0f, COL_GRIS4, false, 1, W - 120.0f});
+        const bool data_error = (u.st.error_code == "data_unavailable");
+        fill_round(c, cx - 200.0f, 286.0f, 400.0f, 2.0f, 1.0f, COL_ROJO);
+        if (data_error) {
+            draw_text(c, "No se puede acceder a tus datos", cx, 354.0f,
+                      TextStyle{24.0f, COL_NEGRO, false, 1, W - 120.0f, true});
+            draw_text(c, "Se creará una cuenta nueva y se perderán los datos anteriores.", cx, 396.0f,
+                      TextStyle{15.5f, COL_ROJO, false, 1, W - 140.0f});
+            const float bw = 150.0f, bh = 44.0f, gap = 14.0f;
+            const float by = 456.0f;
+            const float ok_x = cx - bw - gap / 2.0f;
+            const float cancel_x = cx + gap / 2.0f;
+            const bool hover_ok = (u.hover_action == "session_ok_new");
+            fill_round(c, ok_x, by, bw, bh, 9.0f,
+                       hover_ok ? SkColorSetRGB(0x2b, 0xc9, 0x42) : COL_VERDE);
+            draw_text(c, "OK", ok_x + bw / 2.0f, by + 28.0f,
+                      TextStyle{17.0f, COL_NEGRO, false, 1, 0.0f, true});
+            add_hit(ok_x, by, bw, bh, "session_ok_new");
+            const bool hover_cancel = (u.hover_action == "session_back");
+            fill_round(c, cancel_x, by, bw, bh, 9.0f,
+                       hover_cancel ? SkColorSetRGB(0xea, 0xfc, 0xee) : COL_BLANCO);
+            stroke_round(c, cancel_x, by, bw, bh, 9.0f, COL_GRIS2, 1.2f);
+            draw_text(c, "Cancelar", cancel_x + bw / 2.0f, by + 28.0f,
+                      TextStyle{17.0f, COL_NEGRO, false, 1});
+            add_hit(cancel_x, by, bw, bh, "session_back");
+            draw_text(c, "Enter: crear cuenta nueva  ·  Esc: cancelar", cx, by + 68.0f,
+                      TextStyle{13.0f, COL_GRIS4, false, 1, W - 120.0f});
+        } else {
+            draw_text(c, "No se pudo iniciar la sesión", cx, 366.0f,
+                      TextStyle{24.0f, COL_NEGRO, false, 1, W - 120.0f, true});
+            draw_text(c, u.st.error.empty() ? "Inténtalo de nuevo." : u.st.error, cx, 402.0f,
+                      TextStyle{16.0f, COL_ROJO, false, 1, W - 120.0f});
+            // Botón para volver atrás y reintentar con el QR.
+            const float bw = 170.0f, bh = 44.0f;
+            const float bx = cx - bw / 2.0f, by = 456.0f;
+            const bool hover = (u.hover_action == "session_back");
+            fill_round(c, bx, by, bw, bh, 9.0f,
+                       hover ? SkColorSetRGB(0x2b, 0xc9, 0x42) : COL_VERDE);
+            draw_text(c, "Volver", cx, by + 28.0f,
+                      TextStyle{17.0f, COL_NEGRO, false, 1, 0.0f, true});
+            add_hit(bx, by, bw, bh, "session_back");
+            draw_text(c, "Esc o Enter para volver al inicio de sesión", cx, by + 68.0f,
+                      TextStyle{13.0f, COL_GRIS4, false, 1, W - 120.0f});
+        }
         return;
     }
 

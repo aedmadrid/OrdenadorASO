@@ -45,6 +45,8 @@ STATE: dict[str, Any] = {
     "error": "",
     "approved_user": None,
     "stage": "",
+    "error_code": "",
+    "pending_user": None,
     "net": {
         "wifi": {"available": False, "connected": False, "ssid": "", "ethernet": False},
         "bluetooth": {"available": False, "powered": False},
@@ -242,12 +244,12 @@ def launch_root_session(mode: str) -> None:
     greetd_start("root", cmd, env)
 
 
-def activate_user(user: dict[str, Any], avatar: str = "") -> None:
+def activate_user(user: dict[str, Any], avatar: str = "", fresh: bool = False) -> None:
     profile_id = str(user.get("id") or "")
     username = str(user.get("username") or "")
     full_name = " ".join(x for x in (user.get("nombre"), user.get("apellido")) if x).strip() or username
     started = time.monotonic()
-    log(f"preparando cuenta {profile_id} ({username})…")
+    log(f"preparando cuenta {profile_id} ({username}) fresh={fresh}…")
     set_stage("Moviendo usuario…")
     stop_cycle = threading.Event()
     threading.Thread(target=stage_cycler, args=(stop_cycle,), daemon=True).start()
@@ -259,6 +261,7 @@ def activate_user(user: dict[str, Any], avatar: str = "") -> None:
                 "username": username,
                 "name": full_name,
                 "avatar_path": avatar,
+                "fresh": fresh,
             },
             timeout=600,
         )
@@ -266,6 +269,16 @@ def activate_user(user: dict[str, Any], avatar: str = "") -> None:
         stop_cycle.set()
     log(f"cuenta preparada en {time.monotonic() - started:.1f}s: {res.get('source', '')}")
     if not res.get("ok"):
+        if res.get("error") == "data_unavailable":
+            with LOCK:
+                STATE["phase"] = "starting_session_error"
+                STATE["stage"] = ""
+                STATE["error"] = "No se puede acceder a tus datos. Se creará una cuenta nueva."
+                STATE["error_code"] = "data_unavailable"
+                STATE["approved_user"] = {"name": full_name or username, "avatar": avatar}
+                STATE["pending_user"] = dict(user)
+            log("datos cifrados inaccesibles; se ofrece crear cuenta nueva")
+            return
         if res.get("error") == "active_elsewhere":
             raise RuntimeError(f"Esta cuenta ya tiene una sesión abierta en {res.get('active_on', 'otro PC')}.")
         raise RuntimeError(f"No se pudo preparar la cuenta: {res.get('error', 'error')}")
@@ -275,6 +288,8 @@ def activate_user(user: dict[str, Any], avatar: str = "") -> None:
         STATE["phase"] = "starting_session"
         STATE["stage"] = "Preparando el escritorio…"
         STATE["error"] = ""
+        STATE["error_code"] = ""
+        STATE["pending_user"] = None
     try:
         launch_desktop(local_user)
     except Exception as exc:
@@ -282,10 +297,26 @@ def activate_user(user: dict[str, Any], avatar: str = "") -> None:
             STATE["phase"] = "starting_session_error"
             STATE["stage"] = ""
             STATE["error"] = f"No se pudo iniciar Cutefish: {exc}"
+            STATE["error_code"] = ""
         log(str(exc))
         return
     log(f"sesión lanzada para {local_user} ({profile_id})")
     threading.Timer(0.9, lambda: os._exit(0)).start()
+
+
+def _run_activate(user: dict[str, Any], avatar: str, fresh: bool = False) -> None:
+    try:
+        activate_user(user, avatar, fresh)
+    except Exception as exc:
+        msg = str(exc)
+        if isinstance(exc, (TimeoutError, socket.timeout)) or msg == "timed out":
+            msg = "La preparación de la cuenta tardó demasiado. Vuelve atrás e inténtalo de nuevo."
+        with LOCK:
+            STATE["phase"] = "starting_session_error"
+            STATE["stage"] = ""
+            STATE["error"] = msg
+            STATE["error_code"] = ""
+        log(f"error preparando sesión: {exc}")
 
 
 def activate_guest() -> None:
@@ -373,17 +404,7 @@ def qr_worker() -> None:
                     }
                     STATE["stage"] = "Moviendo usuario…"
                     STATE["error"] = ""
-                try:
-                    activate_user(user, avatar)
-                except Exception as exc:
-                    msg = str(exc)
-                    if isinstance(exc, (TimeoutError, socket.timeout)) or msg == "timed out":
-                        msg = "La preparación de la cuenta tardó demasiado. Vuelve atrás e inténtalo de nuevo."
-                    with LOCK:
-                        STATE["phase"] = "starting_session_error"
-                        STATE["stage"] = ""
-                        STATE["error"] = msg
-                    log(f"error preparando sesión: {exc}")
+                _run_activate(user, avatar, False)
                 continue
             if status in ("expired", "cancelled", "consumed", "unknown"):
                 with LOCK:
@@ -427,6 +448,7 @@ def public_state() -> dict[str, Any]:
             "error": STATE["error"],
             "approved_user": STATE["approved_user"],
             "stage": STATE["stage"],
+            "error_code": STATE["error_code"],
             "net": STATE["net"],
         }
 
@@ -462,6 +484,24 @@ def handle_ui_request(req: dict[str, Any]) -> dict[str, Any]:
             return {"ok": False, "error": "Dispositivo vacío"}
         return control_request({"action": "bt_pair", "mac": mac}, timeout=45)
 
+    # Confirmar creación de cuenta nueva cuando los datos cifrados no se pueden abrir.
+    if cmd == "session_new_account":
+        with LOCK:
+            user = STATE.get("pending_user")
+            approved = STATE.get("approved_user") or {}
+            avatar = str(approved.get("avatar") or "")
+            name = str(approved.get("name") or "")
+            if not isinstance(user, dict) or not user.get("id"):
+                return {"ok": False, "error": "No hay ninguna cuenta pendiente"}
+            STATE["phase"] = "starting_session"
+            STATE["stage"] = "Moviendo usuario…"
+            STATE["error"] = ""
+            STATE["error_code"] = ""
+            STATE["approved_user"] = {"name": name, "avatar": avatar}
+        threading.Thread(target=_run_activate, args=(user, avatar, True), daemon=True).start()
+        log("usuario confirma crear cuenta nueva")
+        return {"ok": True}
+
     # Acceso de invitado oculto: escribir «invitado» en el greeter.
     # Volver atrás desde la pantalla de error: descartar el intento y generar
     # un QR nuevo sin reiniciar el greeter.
@@ -469,8 +509,10 @@ def handle_ui_request(req: dict[str, Any]) -> dict[str, Any]:
         with LOCK:
             STATE["phase"] = "starting"
             STATE["error"] = ""
+            STATE["error_code"] = ""
             STATE["stage"] = ""
             STATE["approved_user"] = None
+            STATE["pending_user"] = None
             STATE["session"] = None
             STATE["qr_matrix"] = []
         try:

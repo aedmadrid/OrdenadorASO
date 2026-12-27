@@ -43,6 +43,10 @@ from typing import Any
 from urllib.parse import quote, urlparse
 
 RETENTION_DAYS = int(os.environ.get("ASO_RETENTION_DAYS", "30"))
+class DataAccessError(RuntimeError):
+    """No se pudo leer/descifrar la copia local de datos."""
+
+
 LOCK = threading.RLock()
 PREPARE_LOCK = threading.Lock()
 PREPARE_ACTIVE = 0
@@ -888,9 +892,12 @@ def open_local_archive(profile_id: str, username: str, display_name: str) -> str
     tmpdir = Path(tempfile.mkdtemp(prefix="aso-open-", dir=str(STORAGE_DIR)))
     try:
         tar_path = tmpdir / "home.tar.zst"
-        decrypt_file(arch, tar_path, profile_id)
-        create_linux_user(profile_id, username, display_name)
-        extract_home_tar(tar_path, local_user)
+        try:
+            decrypt_file(arch, tar_path, profile_id)
+            create_linux_user(profile_id, username, display_name)
+            extract_home_tar(tar_path, local_user)
+        except Exception as exc:  # noqa: BLE001
+            raise DataAccessError(str(exc)) from exc
         return local_user
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
@@ -1075,11 +1082,13 @@ def download_archive_from_peer(peer: str, profile_id: str, dest: Path) -> str:
 
 # ── Preparar sesión ──────────────────────────────────────────────────────────
 
-def prepare_session(profile_id: str, username: str = "", display_name: str = "", avatar_path: str = "") -> dict[str, Any]:
+def prepare_session(profile_id: str, username: str = "", display_name: str = "", avatar_path: str = "", fresh: bool = False) -> dict[str, Any]:
     if not profile_id:
         return {"ok": False, "error": "profile_id_vacio"}
     with LOCK:
         gc()
+        if fresh:
+            purge_local(profile_id)
         meta = read_meta(profile_id)
         local_user = local_user_for(profile_id)
         home = home_of(local_user)
@@ -1647,10 +1656,14 @@ class ControlHandler(socketserver.StreamRequestHandler):
                     str(req.get("username", "")),
                     str(req.get("name", "")),
                     str(req.get("avatar_path", "")),
+                    bool(req.get("fresh", False)),
                 )
+            except DataAccessError as exc:
+                log(f"datos locales inaccesibles: {exc}")
+                res = {"ok": False, "error": "data_unavailable", "detail": str(exc)}
             except Exception as exc:  # noqa: BLE001
                 log(f"error preparando sesión: {exc}")
-                res = {"ok": False, "error": f"No se pudo abrir tu copia de datos cifrada ({exc})."}
+                res = {"ok": False, "error": f"No se pudo preparar la cuenta ({exc})."}
             finally:
                 with PREPARE_LOCK:
                     PREPARE_ACTIVE -= 1
