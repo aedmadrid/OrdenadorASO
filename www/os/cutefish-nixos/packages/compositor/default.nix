@@ -77,6 +77,36 @@ stdenv.mkDerivation (finalAttrs: {
     # exists on Debian-derived systems.
     substituteInPlace src/cursor/theme.cpp \
       --replace-fail '        paths.push_back("/usr/share/pixmaps");' ""
+    # ASOLinux: durante el vídeo de bienvenida no dibujar el escritorio
+    # (wallpaper/barra/dock) hasta que mpv avise con el fichero marcador
+    # ASO_COMPOSITOR_WAIT_FILE. La pantalla queda negra y el vídeo sale primero.
+    substituteInPlace src/core/compositor_shell.h \
+      --replace-fail '    base::Timer m_sceneSync {mainLoop()};' '    base::Timer m_sceneSync {mainLoop()};
+    base::Timer m_asoShellRetry {mainLoop()};'
+    substituteInPlace src/core/compositor_shell.cpp \
+      --replace-fail '#include <malloc.h>' '#include <malloc.h>
+#include <chrono>
+#include <cstdlib>
+#include <memory>
+#include <string>' \
+      --replace-fail '    mainLoop()->post([this] { initShell(); });' '    mainLoop()->post([this] {
+        const char *asoWait = std::getenv("ASO_COMPOSITOR_WAIT_FILE");
+        if (asoWait && asoWait[0] && ::access(asoWait, F_OK) != 0) {
+            auto asoTries = std::make_shared<int>(0);
+            auto asoPath = std::make_shared<std::string>(asoWait);
+            m_asoShellRetry.setSingleShot(true);
+            m_asoShellRetry.onTimeout = [this, asoTries, asoPath] {
+                if (++(*asoTries) < 300 && ::access(asoPath->c_str(), F_OK) != 0) {
+                    m_asoShellRetry.start(std::chrono::milliseconds(100));
+                    return;
+                }
+                initShell();
+            };
+            m_asoShellRetry.start(std::chrono::milliseconds(100));
+            return;
+        }
+        initShell();
+    });'
     # Avatar del menú superior: foto de VerificASO (~/.face) con esquinas
     # redondeadas como en ASO.app (8 px sobre 30 px); si no hay foto, el logo.
     substituteInPlace src/shell/menubar/app_menus_view.cpp \

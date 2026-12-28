@@ -115,7 +115,7 @@ let
     MPV_SOCK="$WD/aso-mpv.sock"
     if [ "$INTRO_NEEDED" -eq 1 ]; then
       rm -f "$INTRO_READY" "$MPV_SOCK" 2>/dev/null || true
-      ASO_DESKTOP_WAIT_FILE="$INTRO_READY" ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session &
+      ASO_DESKTOP_WAIT_FILE="$INTRO_READY" ASO_COMPOSITOR_WAIT_FILE="$INTRO_READY" ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session &
     else
       ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session &
     fi
