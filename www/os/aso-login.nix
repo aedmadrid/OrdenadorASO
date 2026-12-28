@@ -91,6 +91,12 @@ let
     # PATH normal de la sesión: sin el Python del roaming para que las apps
     # (p. ej. Affinity) no cojan caminos que dependan de él.
     export PATH=/run/current-system/sw/bin:/run/wrappers/bin
+    # En VMs con tarjeta virtio (sin virgl), GL software (llvmpipe) satura la CPU
+    # y provoca tirones/artefactos; usar el renderizador 2D pixman de wlroots.
+    if [ -e /sys/class/drm/card0/device/driver ] && \
+       readlink -f /sys/class/drm/card0/device/driver 2>/dev/null | grep -q virtio; then
+      export WLR_RENDERER="''${WLR_RENDERER:-pixman}"
+    fi
     # Menos fragmentación de heap en los procesos C++/Skia del escritorio.
     export MALLOC_ARENA_MAX=2
     export MALLOC_TRIM_THRESHOLD_=65536
