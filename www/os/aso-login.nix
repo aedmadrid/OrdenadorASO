@@ -134,10 +134,10 @@ let
         --no-input-default-bindings --keepaspect=yes --panscan=1.0 \
         --video-unscaled=no --background-color='#040406' \
         --vo=gpu --gpu-context=wayland --hwdec=auto --ao=alsa --audio-fallback-to-null=yes \
-        --input-ipc-server="$MPV_SOCK" \
+        --load-scripts=no --input-ipc-server="$MPV_SOCK" \
         --save-position-on-quit=no ${./assets/aso-intro.mp4} >/dev/null 2>&1 &
       MPV_PID=$!
-      ${pkgs.python3}/bin/python3 ${./assets/aso-wait-mpv.py} "$MPV_SOCK" "$INTRO_READY" 6 >/dev/null 2>&1 &
+      ${pkgs.python3}/bin/python3 ${./assets/aso-wait-mpv.py} "$MPV_SOCK" "$INTRO_READY" 20 >/dev/null 2>&1 &
       MPV_WAIT_PID=$!
       wait "$MPV_PID" 2>/dev/null || true
       # Por si mpv falló antes de avisar: liberar siempre el escritorio.

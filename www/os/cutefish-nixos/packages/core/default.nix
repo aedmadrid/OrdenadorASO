@@ -71,7 +71,7 @@ stdenv.mkDerivation (finalAttrs: {
       --replace-fail '    m_compositorReady = true;' '    m_compositorReady = true;
     if (const char *asoWaitFile = std::getenv("ASO_DESKTOP_WAIT_FILE")) {
         if (asoWaitFile[0]) {
-            for (int asoWait = 0; asoWait < 150 && !std::filesystem::exists(asoWaitFile); ++asoWait)
+            for (int asoWait = 0; asoWait < 250 && !std::filesystem::exists(asoWaitFile); ++asoWait)
                 ::usleep(100 * 1000);
         }
     } else if (const char *asoDelay = std::getenv("ASO_DESKTOP_DELAY_MS")) {

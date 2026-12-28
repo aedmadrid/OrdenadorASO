@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Espera a que mpv tenga el vídeo configurado en su salida Wayland y crea el
-fichero marcador que desbloquea el arranque del escritorio Cutefish.
+"""Espera a que mpv tenga el vídeo realmente dibujado (vo-configured y con
+tiempo de reproducción avanzando) y crea el fichero marcador que desbloquea
+el arranque del escritorio Cutefish.
 
 Uso: aso-wait-mpv.py <socket-ipc-mpv> <fichero-marcador> [timeout_segundos]
 """
@@ -50,18 +51,29 @@ def main():
         return 1
     sock_path = sys.argv[1]
     marker = sys.argv[2]
-    timeout = float(sys.argv[3]) if len(sys.argv) > 3 else 6.0
+    timeout = float(sys.argv[3]) if len(sys.argv) > 3 else 20.0
     deadline = time.monotonic() + timeout
     visible = False
+    vc_since = None
     while time.monotonic() < deadline:
         if os.path.exists(sock_path):
             if get_prop(sock_path, "vo-configured") is True:
-                visible = True
-                break
+                tp = get_prop(sock_path, "time-pos")
+                if isinstance(tp, (int, float)) and tp >= 0.05:
+                    visible = True
+                    break
+                if vc_since is None:
+                    vc_since = time.monotonic()
+                elif time.monotonic() - vc_since > 0.8:
+                    # vo-configured activo pero time-pos aún no disponible
+                    visible = True
+                    break
+            else:
+                vc_since = None
         time.sleep(0.05)
     if visible:
         # Margen mínimo para que el primer fotograma esté ya pintado.
-        time.sleep(0.35)
+        time.sleep(0.25)
     else:
         # Si mpv no llega a arrancar/dibujar, no bloquear el escritorio.
         time.sleep(0.1)

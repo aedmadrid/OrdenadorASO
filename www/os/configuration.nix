@@ -253,6 +253,10 @@ in
   '';
 
   users.mutableUsers = true;
+  # Shell por defecto en ASOLinux: fish (también para cuentas nuevas de roaming y el invitado).
+  programs.fish.enable = true;
+  users.defaultUserShell = pkgs.fish;
+  environment.shells = [ pkgs.fish ];
   users.users.greeter = {
     isSystemUser = true;
     group = "greeter";
@@ -336,6 +340,7 @@ in
   environment.systemPackages = with pkgs; [
     curl
     vim
+    fish
     bluez
     e2fsprogs
     smartmontools

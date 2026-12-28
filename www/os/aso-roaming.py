@@ -713,7 +713,7 @@ def create_named_linux_user(local_user: str, username: str, display_name: str) -
             if group in existing:
                 groups.append(group)
         gecos = (display_name or username or local_user).replace(":", " ").strip()[:120]
-        cmd = ["useradd", "-M", "-d", str(home), "-s", "/bin/bash", "-c", gecos, "--user-group"]
+        cmd = ["useradd", "-M", "-d", str(home), "-s", "/run/current-system/sw/bin/fish", "-c", gecos, "--user-group"]
         if groups:
             cmd += ["-G", ",".join(groups)]
         cmd.append(local_user)
