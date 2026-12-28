@@ -107,11 +107,15 @@ let
     if [ ! -e "$INTRO_MARKER" ]; then
       INTRO_NEEDED=1
     fi
-    # Arrancar el compositor y, si hay vídeo de bienvenida, retrasar 1 s el
-    # shell/escritorio: el vídeo aparece primero y el escritorio carga por
-    # debajo mientras se reproduce.
+    # Arrancar el compositor; si hay vídeo de bienvenida, el shell/escritorio
+    # espera al marcador ASO_DESKTOP_WAIT_FILE. El vídeo se lanza primero y,
+    # en cuanto mpv lo tiene dibujado a pantalla completa, se suelta el
+    # escritorio para que cargue por debajo mientras se reproduce.
+    INTRO_READY="$WD/aso-intro-visible"
+    MPV_SOCK="$WD/aso-mpv.sock"
     if [ "$INTRO_NEEDED" -eq 1 ]; then
-      ASO_DESKTOP_DELAY_MS=1000 ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session &
+      rm -f "$INTRO_READY" "$MPV_SOCK" 2>/dev/null || true
+      ASO_DESKTOP_WAIT_FILE="$INTRO_READY" ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session &
     else
       ${pkgs.cutefish.cutefish-core}/bin/cutefish-wayland-session &
     fi
@@ -130,9 +134,16 @@ let
         --no-input-default-bindings --keepaspect=yes --panscan=1.0 \
         --video-unscaled=no --background-color='#040406' \
         --vo=gpu --gpu-context=wayland --hwdec=auto --ao=alsa --audio-fallback-to-null=yes \
+        --input-ipc-server="$MPV_SOCK" \
         --save-position-on-quit=no ${./assets/aso-intro.mp4} >/dev/null 2>&1 &
       MPV_PID=$!
+      ${pkgs.python3}/bin/python3 ${./assets/aso-wait-mpv.py} "$MPV_SOCK" "$INTRO_READY" 6 >/dev/null 2>&1 &
+      MPV_WAIT_PID=$!
       wait "$MPV_PID" 2>/dev/null || true
+      # Por si mpv falló antes de avisar: liberar siempre el escritorio.
+      ${pkgs.coreutils}/bin/touch "$INTRO_READY" 2>/dev/null || true
+      kill "$MPV_WAIT_PID" 2>/dev/null || true
+      wait "$MPV_WAIT_PID" 2>/dev/null || true
       ${pkgs.coreutils}/bin/touch "$INTRO_MARKER" 2>/dev/null || true
     else
       sleep 1.5
