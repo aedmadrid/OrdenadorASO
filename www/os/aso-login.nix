@@ -92,9 +92,12 @@ let
     # (p. ej. Affinity) no cojan caminos que dependan de él.
     export PATH=/run/current-system/sw/bin:/run/wrappers/bin
     # En VMs con tarjeta virtio (sin virgl), GL software (llvmpipe) satura la CPU
-    # y provoca tirones/artefactos; usar el renderizador 2D pixman de wlroots.
+    # y provoca tirones/artefactos; usar el renderizador 2D pixman de wlroots
+    # y salida de vídeo software wlshm (solo para el vídeo de bienvenida).
+    IS_VIRTIO=0
     if [ -e /sys/class/drm/card0/device/driver ] && \
        readlink -f /sys/class/drm/card0/device/driver 2>/dev/null | grep -q virtio; then
+      IS_VIRTIO=1
       export WLR_RENDERER="''${WLR_RENDERER:-pixman}"
     fi
     # Menos fragmentación de heap en los procesos C++/Skia del escritorio.
@@ -135,11 +138,15 @@ let
     # (como background-size: cover) antes de que se dibuje el escritorio.
     if [ "$INTRO_NEEDED" -eq 1 ] && kill -0 "$CUTEFISH_PID" 2>/dev/null; then
       ${pkgs.coreutils}/bin/mkdir -p "$HOME/.config" 2>/dev/null || true
+      VO_ARGS=(--vo=gpu --gpu-context=wayland --hwdec=auto)
+      if [ "$IS_VIRTIO" -eq 1 ]; then
+        VO_ARGS=(--vo=wlshm --hwdec=no)
+      fi
       WAYLAND_DISPLAY=cutefish-0 ${pkgs.coreutils}/bin/timeout 25 ${pkgs.mpv}/bin/mpv \
         --no-config --really-quiet --no-terminal --fs --no-border --no-osc \
         --no-input-default-bindings --keepaspect=yes --panscan=1.0 \
         --video-unscaled=no --background-color='#040406' \
-        --vo=gpu --gpu-context=wayland --hwdec=auto --ao=alsa --audio-fallback-to-null=yes \
+        "''${VO_ARGS[@]}" --ao=alsa --audio-fallback-to-null=yes \
         --load-scripts=no --input-ipc-server="$MPV_SOCK" \
         --save-position-on-quit=no ${./assets/aso-intro.mp4} >/dev/null 2>&1 &
       MPV_PID=$!
